@@ -1853,6 +1853,53 @@ def test_viewport_clip_bounds_keep_transform_origin_roundoff() -> None:
     assert result.unprintable_fragments.reason_codes == ("fill_rule_cancelled",)
 
 
+def test_viewport_clip_bounds_keep_census_at_one_ulp_overhang() -> None:
+    overhang = 4.547473508864641e-13
+    result = lumina_svg_core.analyze_svg_svg(
+        "<svg viewBox='0 0 2868 100'>"
+        f"<g transform='translate(-{overhang:.17g} 0)'>"
+        "<svg width='2868' height='100' viewBox='0 0 2868 100'>"
+        "<rect width='2868' height='100'/>"
+        "<path d='M10 10Q11 12 12 10Q11 12 10 10Z' fill-rule='evenodd'/>"
+        "</svg></g></svg>", 230.0, 0.02, allow_strokes=False,
+    )
+
+    assert result.status == "supported", result.reason_code
+    assert result.bbox[0] == pytest.approx(-overhang, rel=1e-14, abs=0)
+    assert result.bbox[2] > 2868.0
+    assert result.raw.component_count == 1
+    assert result.unprintable_fragments.reason_codes == ("fill_rule_cancelled",)
+
+
+@pytest.mark.parametrize("linecap", ["butt", "square", "round"])
+def test_closed_round_join_stroke_has_exact_bounds_for_every_cap(linecap: str) -> None:
+    result = lumina_svg_core.analyze_svg_svg(
+        "<svg><path d='M0 0C20 -20 20 -20 40 0L40 40L0 40Z' "
+        "transform='scale(2 3)' fill='none' stroke='red' stroke-width='4' "
+        f"stroke-linejoin='round' stroke-linecap='{linecap}'/></svg>",
+        88.0, 0.02,
+    )
+
+    assert result.status == "supported", result.reason_code
+    # The cubic reaches y=-15 and round stroke support is (4, 6) after scaling.
+    assert result.bbox == (-4.0, -51.0, 88.0, 177.0)
+
+
+def test_clip_sizing_refines_to_a_microscopic_triangular_intersection() -> None:
+    result = lumina_svg_core.analyze_svg_svg(
+        "<svg><defs><clipPath id='c'><path d='M0 0H1000L0 1000Z'/>"
+        "</clipPath></defs><rect x='999.9999' width='1000' height='1000' "
+        "clip-path='url(#c)'/></svg>", 100.0, 0.02, allow_strokes=False,
+    )
+
+    assert result.status == "supported", result.reason_code
+    assert result.bbox == pytest.approx((999.9999, 0.0, 1e-4, 1e-4), abs=5e-9)
+    ring = next(geometry_rings(result, result.raw, 0))
+    physical = Polygon(ring * result.scale_factor)
+    expected = Polygon([(0, 0), (100, 0), (0, 100)])
+    assert physical.boundary.hausdorff_distance(expected.boundary) <= 0.02
+
+
 def test_viewport_clip_bounds_preserve_visible_overflow_dimensions() -> None:
     result = lumina_svg_core.analyze_svg_svg(
         "<svg viewBox='0 0 100 100' overflow='visible'>"

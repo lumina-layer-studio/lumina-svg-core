@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.3.5 — Descriptive SVG elements and adaptive clip sizing
+
+- Support SVG `<metadata>`, `<title>`, and `<desc>` natively, including
+  well-formed foreign namespace content. Keep descriptive nodes available
+  to adjacent and general sibling CSS selectors without recording paint
+  from their subtrees.
+- Use exact rotation coefficients at multiples of 90 degrees for transforms
+  and elliptical arc axes. Compose explicit and layout transforms directly
+  in double precision.
+- Allow up to two ULPs of viewport extent roundoff. Estimate clipped widths
+  on a coarse grid and refine as needed for narrow intersections. Preserve
+  visible overflow and fragment diagnostics.
+- Compute analytic stroke bounds for an undashed single closed contour with
+  round joins, regardless of cap style.
+
+0.3.5 原生支持 `<metadata>`、`<title>` 和 `<desc>`，包括其中格式合法的外部
+命名空间内容。描述节点保留 CSS 相邻兄弟和通用兄弟选择器语义，描述子树不产生绘制。
+旋转和椭圆弧轴在 90° 的整数倍角度使用精确系数，显式变换与布局变换直接以双精度组合。
+视口尺寸判定允许两个 ULP 的舍入差，裁切尺寸从粗网格开始估算，遇到狭窄交集时逐级细化，
+保留真实画布溢出和片段诊断。采用圆角连接的单条闭合无虚线描边轮廓直接计算解析包络，
+结果与端帽样式无关。
+
 ## 0.3.4 — Clipped SVG bounds scaling
 
 - Avoid excessive curve subdivision in clipped-document sizing when the

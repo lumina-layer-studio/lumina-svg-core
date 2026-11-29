@@ -11,6 +11,7 @@ struct AttributeCapability {
     bool needsColorValidation{false};
 };
 
+bool isDescriptiveElement(std::string_view localName);
 bool hasPrefix(std::string_view value, std::string_view prefix);
 bool isUnimplementedGeometryCssProperty(std::string_view name);
 bool isDeferredCssCapabilityProperty(std::string_view name, bool knownCssProperty);

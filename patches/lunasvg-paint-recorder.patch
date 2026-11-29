@@ -859,7 +859,7 @@ index 0a4399f..855b964 100644
  {
      if(layoutIfNeeded)
 diff --git a/source/svgelement.cpp b/source/svgelement.cpp
-index 7d62cc6..17017e4 100644
+index 7d62cc6..b3f6059 100644
 --- a/source/svgelement.cpp
 +++ b/source/svgelement.cpp
 @@ -3,13 +3,33 @@
@@ -896,15 +896,65 @@ index 7d62cc6..17017e4 100644
  ElementID elementid(std::string_view name)
  {
      static const struct {
-@@ -126,6 +146,7 @@ std::unique_ptr<SVGElement> SVGElement::create(Document* document, ElementID id)
+@@ -20,6 +40,7 @@ ElementID elementid(std::string_view name)
+         {"circle", ElementID::Circle},
+         {"clipPath", ElementID::ClipPath},
+         {"defs", ElementID::Defs},
++        {"desc", ElementID::Desc},
+         {"ellipse", ElementID::Ellipse},
+         {"g", ElementID::G},
+         {"image", ElementID::Image},
+@@ -27,6 +48,7 @@ ElementID elementid(std::string_view name)
+         {"linearGradient", ElementID::LinearGradient},
+         {"marker", ElementID::Marker},
+         {"mask", ElementID::Mask},
++        {"metadata", ElementID::Metadata},
+         {"path", ElementID::Path},
+         {"pattern", ElementID::Pattern},
+         {"polygon", ElementID::Polygon},
+@@ -38,6 +60,7 @@ ElementID elementid(std::string_view name)
+         {"svg", ElementID::Svg},
+         {"symbol", ElementID::Symbol},
+         {"text", ElementID::Text},
++        {"title", ElementID::Title},
+         {"tspan", ElementID::Tspan},
+         {"use", ElementID::Use}
+     };
+@@ -68,6 +91,14 @@ std::unique_ptr<SVGNode> SVGTextNode::clone(bool deep) const
+ 
+ const std::string emptyString;
+ 
++class SVGDescriptiveElement final : public SVGElement {
++public:
++    using SVGElement::SVGElement;
++
++    void parseAttribute(PropertyID, const std::string&) final {}
++    void layout(SVGLayoutState&) final {}
++};
++
+ std::unique_ptr<SVGElement> SVGElement::create(Document* document, ElementID id)
+ {
+     switch(id) {
+@@ -87,6 +118,10 @@ std::unique_ptr<SVGElement> SVGElement::create(Document* document, ElementID id)
+         return std::make_unique<SVGLineElement>(document);
+     case ElementID::Defs:
+         return std::make_unique<SVGDefsElement>(document);
++    case ElementID::Desc:
++    case ElementID::Metadata:
++    case ElementID::Title:
++        return std::make_unique<SVGDescriptiveElement>(document, id);
+     case ElementID::Polygon:
+     case ElementID::Polyline:
+         return std::make_unique<SVGPolyElement>(document, id);
+@@ -126,6 +161,7 @@ std::unique_ptr<SVGElement> SVGElement::create(Document* document, ElementID id)
  SVGElement::SVGElement(Document* document, ElementID id)
      : SVGNode(document)
      , m_id(id)
-+    , m_sourceIndex(document->allocateSourceIndex())
++    , m_sourceIndex(isDescriptiveElement(id) ? -1 : document->allocateSourceIndex())
  {
  }
  
-@@ -215,59 +236,132 @@ bool SVGElement::setAttribute(const Attribute& attribute)
+@@ -215,59 +251,132 @@ bool SVGElement::setAttribute(const Attribute& attribute)
      return setAttribute(attribute.specificity(), attribute.id(), attribute.value());
  }
  
@@ -1072,7 +1122,7 @@ index 7d62cc6..17017e4 100644
      m_children.push_back(std::move(child));
      return &*m_children.back();
  }
-@@ -428,14 +522,32 @@ Size SVGElement::currentViewportSize() const
+@@ -428,14 +537,32 @@ Size SVGElement::currentViewportSize() const
  void SVGElement::cloneChildren(SVGElement* parentElement) const
  {
      for(const auto& child : m_children) {
@@ -1105,7 +1155,7 @@ index 7d62cc6..17017e4 100644
      if(deep) { cloneChildren(element.get()); }
      return element;
  }
-@@ -455,6 +567,13 @@ void SVGElement::layoutElement(const SVGLayoutState& state)
+@@ -455,6 +582,13 @@ void SVGElement::layoutElement(const SVGLayoutState& state)
      m_clipper = getClipper(state.clip_path());
      m_masker = getMasker(state.mask());
      m_opacity = state.opacity();
@@ -1119,7 +1169,16 @@ index 7d62cc6..17017e4 100644
  
      m_font_size = state.font_size();
      m_display = state.display();
-@@ -596,28 +715,56 @@ SVGGraphicsElement::SVGGraphicsElement(Document* document, ElementID id)
+@@ -494,7 +628,7 @@ void SVGElement::render(SVGRenderState& state) const
+ 
+ bool SVGElement::isHiddenElement() const
+ {
+-    if(isDisplayNone())
++    if(isDisplayNone() || isDescriptiveElement(m_id))
+         return true;
+     switch(m_id) {
+     case ElementID::Defs:
+@@ -596,28 +730,56 @@ SVGGraphicsElement::SVGGraphicsElement(Document* document, ElementID id)
      addProperty(m_transform);
  }
  
@@ -1184,17 +1243,34 @@ index 7d62cc6..17017e4 100644
      return strokeData;
  }
  
-@@ -646,7 +793,8 @@ Transform SVGSVGElement::localTransform() const
-     };
- 
-     if(isRootElement())
--        return viewBoxToViewTransform(viewportRect.size());
-+        return SVGGraphicsElement::localTransform()
-+            * viewBoxToViewTransform(viewportRect.size());
-     return SVGGraphicsElement::localTransform() * Transform::translated(viewportRect.x, viewportRect.y) * viewBoxToViewTransform(viewportRect.size());
+@@ -635,7 +797,7 @@ SVGSVGElement::SVGSVGElement(Document* document)
+     addProperty(m_height);
  }
  
-@@ -665,9 +813,22 @@ void SVGSVGElement::render(SVGRenderState& state) const
+-Transform SVGSVGElement::localTransform() const
++Transform SVGSVGElement::contentTransform() const
+ {
+     LengthContext lengthContext(this);
+     const Rect viewportRect = {
+@@ -645,9 +807,15 @@ Transform SVGSVGElement::localTransform() const
+         lengthContext.valueForLength(m_height)
+     };
+ 
++    const auto viewBoxTransform = viewBoxToViewTransform(viewportRect.size());
+     if(isRootElement())
+-        return viewBoxToViewTransform(viewportRect.size());
+-    return SVGGraphicsElement::localTransform() * Transform::translated(viewportRect.x, viewportRect.y) * viewBoxToViewTransform(viewportRect.size());
++        return viewBoxTransform;
++    return Transform::translated(viewportRect.x, viewportRect.y) * viewBoxTransform;
++}
++
++Transform SVGSVGElement::localTransform() const
++{
++    return SVGGraphicsElement::localTransform() * contentTransform();
+ }
+ 
+ void SVGSVGElement::render(SVGRenderState& state) const
+@@ -665,9 +833,22 @@ void SVGSVGElement::render(SVGRenderState& state) const
      SVGBlendInfo blendInfo(this);
      SVGRenderState newState(this, state, localTransform());
      newState.beginGroup(blendInfo);
@@ -1219,7 +1295,7 @@ index 7d62cc6..17017e4 100644
      newState.endGroup(blendInfo);
  }
  
-@@ -691,9 +852,9 @@ SVGElement* SVGRootElement::getElementById(std::string_view id) const
+@@ -691,9 +872,9 @@ SVGElement* SVGRootElement::getElementById(std::string_view id) const
      return it->second;
  }
  
@@ -1231,7 +1307,30 @@ index 7d62cc6..17017e4 100644
  }
  
  void SVGRootElement::layout(SVGLayoutState& state)
-@@ -782,13 +943,16 @@ void SVGUseElement::render(SVGRenderState& state) const
+@@ -758,7 +939,7 @@ SVGUseElement::SVGUseElement(Document* document)
+     addProperty(m_height);
+ }
+ 
+-Transform SVGUseElement::localTransform() const
++Transform SVGUseElement::contentTransform() const
+ {
+     LengthContext lengthContext(this);
+     const Point translation = {
+@@ -766,7 +947,12 @@ Transform SVGUseElement::localTransform() const
+         lengthContext.valueForLength(m_y)
+     };
+ 
+-    return SVGGraphicsElement::localTransform() * Transform::translated(translation.x, translation.y);
++    return Transform::translated(translation.x, translation.y);
++}
++
++Transform SVGUseElement::localTransform() const
++{
++    return SVGGraphicsElement::localTransform() * contentTransform();
+ }
+ 
+ void SVGUseElement::render(SVGRenderState& state) const
+@@ -782,13 +968,16 @@ void SVGUseElement::render(SVGRenderState& state) const
  
  void SVGUseElement::build()
  {
@@ -1249,7 +1348,7 @@ index 7d62cc6..17017e4 100644
  }
  
  inline bool isDisallowedElement(const SVGElement* element)
-@@ -833,10 +997,16 @@ std::unique_ptr<SVGElement> SVGUseElement::cloneTargetElement(SVGElement* target
+@@ -833,10 +1022,16 @@ std::unique_ptr<SVGElement> SVGUseElement::cloneTargetElement(SVGElement* target
      }
  
      auto newElement = SVGElement::create(document(), tagId);
@@ -1266,7 +1365,7 @@ index 7d62cc6..17017e4 100644
                  newElement->setAttribute(attribute);
              }
          }
-@@ -1016,9 +1186,22 @@ void SVGMarkerElement::renderMarker(SVGRenderState& state, const Point& origin,
+@@ -1016,9 +1211,22 @@ void SVGMarkerElement::renderMarker(SVGRenderState& state, const Point& origin,
      SVGBlendInfo blendInfo(this);
      SVGRenderState newState(this, state, markerTransform(origin, angle, strokeWidth));
      newState.beginGroup(blendInfo);
@@ -1291,7 +1390,7 @@ index 7d62cc6..17017e4 100644
      newState.endGroup(blendInfo);
  }
  
-@@ -1078,29 +1261,66 @@ inline const SVGGeometryElement* toSVGGeometryElement(const SVGNode* node)
+@@ -1078,29 +1286,67 @@ inline const SVGGeometryElement* toSVGGeometryElement(const SVGNode* node)
  
  void SVGClipPathElement::applyClipPath(SVGRenderState& state) const
  {
@@ -1333,7 +1432,9 @@ index 7d62cc6..17017e4 100644
              if(element->id() != ElementID::Use)
                  continue;
 -            clipTransform.multiply(element->localTransform());
-             shapeElement = toSVGGeometryElement(element->firstChild());
+-            shapeElement = toSVGGeometryElement(element->firstChild());
++            shapeElement = toSVGGeometryElement(
++                static_cast<const SVGUseElement*>(element)->generatedChild());
 +            if(shapeElement == nullptr || !shapeElement->isRenderable())
 +                continue;
 +            SVGRenderState useState(
@@ -1376,7 +1477,17 @@ index 7d62cc6..17017e4 100644
          return;
      }
  
-@@ -1222,4 +1442,247 @@ void SVGMaskElement::layoutElement(const SVGLayoutState& state)
+@@ -1124,7 +1370,8 @@ bool SVGClipPathElement::requiresMasking() const
+                 continue;
+             if(element->clipper())
+                 return true;
+-            shapeElement = toSVGGeometryElement(element->firstChild());
++            shapeElement = toSVGGeometryElement(
++                static_cast<const SVGUseElement*>(element)->generatedChild());
+         }
+ 
+         if(shapeElement == nullptr || !shapeElement->isRenderable())
+@@ -1222,4 +1469,247 @@ void SVGMaskElement::layoutElement(const SVGLayoutState& state)
      SVGElement::layoutElement(state);
  }
  
@@ -1625,10 +1736,10 @@ index 7d62cc6..17017e4 100644
 +
  } // namespace lunasvg
 diff --git a/source/svgelement.h b/source/svgelement.h
-index ff5d008..ded889d 100644
+index ff5d008..d5d2c69 100644
 --- a/source/svgelement.h
 +++ b/source/svgelement.h
-@@ -80,6 +80,14 @@ private:
+@@ -80,12 +80,21 @@ private:
  
  using AttributeList = std::forward_list<Attribute>;
  
@@ -1643,7 +1754,41 @@ index ff5d008..ded889d 100644
  enum class ElementID : uint8_t {
      Unknown = 0,
      Star,
-@@ -140,6 +148,14 @@ public:
+     Circle,
+     ClipPath,
+     Defs,
++    Desc,
+     Ellipse,
+     G,
+     Image,
+@@ -93,6 +102,7 @@ enum class ElementID : uint8_t {
+     LinearGradient,
+     Marker,
+     Mask,
++    Metadata,
+     Path,
+     Pattern,
+     Polygon,
+@@ -104,12 +114,18 @@ enum class ElementID : uint8_t {
+     Svg,
+     Symbol,
+     Text,
++    Title,
+     Tspan,
+     Use
+ };
+ 
+ ElementID elementid(std::string_view name);
+ 
++inline bool isDescriptiveElement(ElementID id)
++{
++    return id == ElementID::Desc || id == ElementID::Metadata || id == ElementID::Title;
++}
++
+ using SVGNodeList = std::list<std::unique_ptr<SVGNode>>;
+ using SVGPropertyList = std::forward_list<SVGProperty*>;
+ 
+@@ -140,6 +156,14 @@ public:
      void setAttributes(const AttributeList& attributes);
      bool setAttribute(const Attribute& attribute);
  
@@ -1658,7 +1803,7 @@ index ff5d008..ded889d 100644
      virtual void parseAttribute(PropertyID id, const std::string& value);
  
      SVGElement* previousElement() const;
-@@ -150,9 +166,40 @@ public:
+@@ -150,9 +174,40 @@ public:
      SVGNode* lastChild() const;
  
      ElementID id() const { return m_id; }
@@ -1694,12 +1839,12 @@ index ff5d008..ded889d 100644
      const AttributeList& attributes() const { return m_attributes; }
      const SVGPropertyList& properties() const { return m_properties; }
      const SVGNodeList& children() const { return m_children; }
-+    bool hasCharacterDataChild() const { return m_hasCharacterDataChild; }
-+    void markCharacterDataChild() { m_hasCharacterDataChild = true; }
++    bool hasUnrepresentedChild() const { return m_hasUnrepresentedChild; }
++    void markUnrepresentedChild() { m_hasUnrepresentedChild = true; }
  
      virtual Transform localTransform() const { return Transform::Identity; }
      virtual Rect fillBoundingBox() const;
-@@ -204,6 +251,7 @@ private:
+@@ -204,6 +259,7 @@ private:
      const SVGClipPathElement* m_clipper = nullptr;
      const SVGMaskElement* m_masker = nullptr;
      float m_opacity = 1.f;
@@ -1707,7 +1852,7 @@ index ff5d008..ded889d 100644
  
      float m_font_size = 12.f;
      Display m_display = Display::Inline;
-@@ -212,9 +260,30 @@ private:
+@@ -212,9 +268,30 @@ private:
      PointerEvents m_pointer_events = PointerEvents::Auto;
  
      ElementID m_id;
@@ -1731,14 +1876,14 @@ index ff5d008..ded889d 100644
 +    std::shared_ptr<DeferredCapabilityMap> m_deferredCapabilities;
      SVGPropertyList m_properties;
      SVGNodeList m_children;
-+    bool m_hasCharacterDataChild{false};
++    bool m_hasUnrepresentedChild{false};
 +    SVGElement* m_previousElement{nullptr};
 +    SVGElement* m_nextElement{nullptr};
 +    SVGElement* m_lastElementChild{nullptr};
  };
  
  inline const SVGElement* toSVGElement(const SVGNode* node)
-@@ -281,15 +350,22 @@ private:
+@@ -281,15 +358,22 @@ private:
  class SVGPaintServer {
  public:
      SVGPaintServer() = default;
@@ -1763,7 +1908,7 @@ index ff5d008..ded889d 100644
  
      bool applyPaint(SVGRenderState& state) const;
  
-@@ -297,6 +373,7 @@ private:
+@@ -297,6 +381,7 @@ private:
      const SVGPaintElement* m_element = nullptr;
      Color m_color = Color::Transparent;
      float m_opacity = 0.f;
@@ -1771,8 +1916,11 @@ index ff5d008..ded889d 100644
  };
  
  class SVGGraphicsElement : public SVGElement {
-@@ -308,7 +385,8 @@ public:
+@@ -306,9 +391,11 @@ public:
+     bool isGraphicsElement() const final { return true; }
+ 
      const SVGTransform& transform() const { return m_transform; }
++    virtual Transform contentTransform() const { return Transform::Identity; }
      Transform localTransform() const override { return m_transform.value(); }
  
 -    SVGPaintServer getPaintServer(const Paint& paint, float opacity) const;
@@ -1781,7 +1929,15 @@ index ff5d008..ded889d 100644
      StrokeData getStrokeData(const SVGLayoutState& state) const;
  
  private:
-@@ -347,7 +425,7 @@ public:
+@@ -324,6 +411,7 @@ public:
+     const SVGLength& width() const { return m_width; }
+     const SVGLength& height() const { return m_height; }
+ 
++    Transform contentTransform() const override;
+     Transform localTransform() const override;
+     void render(SVGRenderState& state) const override;
+ 
+@@ -347,7 +435,7 @@ public:
      SVGRootElement* layoutIfNeeded();
  
      SVGElement* getElementById(std::string_view id) const;
@@ -1790,10 +1946,15 @@ index ff5d008..ded889d 100644
      void layout(SVGLayoutState& state) final;
  
      void forceLayout();
-@@ -370,6 +448,10 @@ public:
+@@ -367,9 +455,15 @@ public:
+     const SVGLength& width() const { return m_width; }
+     const SVGLength& height() const { return m_height; }
+ 
++    Transform contentTransform() const final;
      Transform localTransform() const final;
      void render(SVGRenderState& state) const final;
      void build() final;
++    const SVGNode* generatedChild() const { return m_generatedChild; }
 +    bool isGeneratedChild(const SVGNode* child) const
 +    {
 +        return child == m_generatedChild;
@@ -1801,7 +1962,7 @@ index ff5d008..ded889d 100644
  
  private:
      std::unique_ptr<SVGElement> cloneTargetElement(SVGElement* targetElement);
-@@ -377,6 +459,7 @@ private:
+@@ -377,6 +471,7 @@ private:
      SVGLength m_y;
      SVGLength m_width;
      SVGLength m_height;
@@ -2189,7 +2350,7 @@ index 4d08ad9..d8caeb5 100644
      LineCap m_stroke_linecap = LineCap::Butt;
      LineJoin m_stroke_linejoin = LineJoin::Miter;
 diff --git a/source/svgparser.cpp b/source/svgparser.cpp
-index 183937c..a525afb 100644
+index 183937c..1b811ce 100644
 --- a/source/svgparser.cpp
 +++ b/source/svgparser.cpp
 @@ -1,11 +1,100 @@
@@ -2489,7 +2650,7 @@ index 183937c..a525afb 100644
      if(selector.type == PseudoClassSelector::Type::Empty)
 -        return element->children().empty();
 +        return element->children().empty()
-+            && !element->hasCharacterDataChild();
++            && !element->hasUnrepresentedChild();
      if(selector.type == PseudoClassSelector::Type::Root)
          return element->isRootElement();
      if(selector.type == PseudoClassSelector::Type::Is) {
@@ -2799,8 +2960,9 @@ index 183937c..a525afb 100644
          return false;
 -    return parseDeclarations(input, rule.declarations);
 +    return parseDeclarations(input, rule.declarations, document, budget);
-+}
-+
+ }
+ 
+-static RuleDataList parseStyleSheet(std::string_view input)
 +static bool hasUnsupportedSelector(
 +    const SelectorList& selectors, size_t depth = 0)
 +{
@@ -2841,9 +3003,8 @@ index 183937c..a525afb 100644
 +{
 +    return std::tie(left.idCount, left.classCount, left.typeCount)
 +        < std::tie(right.idCount, right.classCount, right.typeCount);
- }
- 
--static RuleDataList parseStyleSheet(std::string_view input)
++}
++
 +static CssSpecificity selectorListSpecificity(const SelectorList& selectors)
 +{
 +    CssSpecificity specificity;
@@ -3256,7 +3417,7 @@ index 183937c..a525afb 100644
              } else {
                  return false;
              }
-@@ -699,35 +1265,166 @@ inline bool decodeText(std::string_view input, std::string& output)
+@@ -699,35 +1265,176 @@ inline bool decodeText(std::string_view input, std::string& output)
  constexpr bool IS_STARTNAMECHAR(int c) { return IS_ALPHA(c) ||  c == '_' || c == ':'; }
  constexpr bool IS_NAMECHAR(int c) { return IS_STARTNAMECHAR(c) || IS_NUM(c) || c == '-' || c == '.'; }
  
@@ -3415,6 +3576,16 @@ index 183937c..a525afb 100644
 -        }
 -
 +    bool hasDoctype = false;
++    const auto insideDescription = [&]() {
++        return currentElement != nullptr
++            && isDescriptiveElement(currentElement->id());
++    };
++    const auto retainAttribute = [&](SVGElement* element, PropertyID id) {
++        if(id == PropertyID::Id && !buffer.empty()
++                && !m_rootElement->addElementById(buffer, element))
++            addCapabilityIssue("unsupported_duplicate_id");
++        element->setAttribute(0x1, id, buffer);
++    };
 +    auto handleText = [&](std::string_view text, bool in_cdata) -> bool {
 +        if(text.empty())
 +            return true;
@@ -3430,13 +3601,13 @@ index 183937c..a525afb 100644
 +
 +        if(currentElement == nullptr || ignoring > 0)
 +            return true;
-+        currentElement->markCharacterDataChild();
++        currentElement->markUnrepresentedChild();
 +        if(currentElement->id() != ElementID::Text && currentElement->id() != ElementID::Tspan && currentElement->id() != ElementID::Style) {
 +            return true;
          }
  
          if(currentElement->id() == ElementID::Style) {
-@@ -738,9 +1435,12 @@ bool Document::parse(const char* data, size_t length)
+@@ -738,9 +1445,12 @@ bool Document::parse(const char* data, size_t length)
              node->setData(buffer);
              currentElement->addChild(std::move(node));
          }
@@ -3449,7 +3620,7 @@ index 183937c..a525afb 100644
      if(length >= 3) {
          auto buffer = (const uint8_t*)(data);
  
-@@ -755,12 +1455,16 @@ bool Document::parse(const char* data, size_t length)
+@@ -755,12 +1465,16 @@ bool Document::parse(const char* data, size_t length)
      while(!input.empty()) {
          if(currentElement) {
              auto text = input.substr(0, input.find('<'));
@@ -3467,7 +3638,7 @@ index 183937c..a525afb 100644
          }
  
          if(!skipDelimiter(input, '<'))
-@@ -771,6 +1475,18 @@ bool Document::parse(const char* data, size_t length)
+@@ -771,6 +1485,18 @@ bool Document::parse(const char* data, size_t length)
              auto n = input.find("?>");
              if(n == std::string_view::npos)
                  return false;
@@ -3477,16 +3648,16 @@ index 183937c..a525afb 100644
 +                        || !isValidXmlDeclaration(input.substr(0, n)))
 +                    return false;
 +                hasXmlDeclaration = true;
-+            } else if(buffer == "xml-stylesheet") {
-+                addCapabilityIssue("unsupported_external_resource");
-+            } else {
-+                addCapabilityIssue("unsupported_processing_instruction");
++            } else if(!insideDescription()) {
++                addCapabilityIssue(buffer == "xml-stylesheet"
++                    ? "unsupported_external_resource"
++                    : "unsupported_processing_instruction");
 +            }
 +            xmlDeclarationAllowed = false;
              input.remove_prefix(n + 2);
              continue;
          }
-@@ -780,21 +1496,36 @@ bool Document::parse(const char* data, size_t length)
+@@ -780,21 +1506,36 @@ bool Document::parse(const char* data, size_t length)
                  auto n = input.find("-->");
                  if(n == std::string_view::npos)
                      return false;
@@ -3526,7 +3697,7 @@ index 183937c..a525afb 100644
                  while(!input.empty() && input.front() != '>') {
                      if(input.front() == '[') {
                          int depth = 1;
-@@ -818,13 +1549,15 @@ bool Document::parse(const char* data, size_t length)
+@@ -818,13 +1559,15 @@ bool Document::parse(const char* data, size_t length)
          }
  
          if(skipDelimiter(input, '/')) {
@@ -3545,7 +3716,7 @@ index 183937c..a525afb 100644
                      return false;
                  currentElement = currentElement->parentElement();
              } else {
-@@ -839,11 +1572,20 @@ bool Document::parse(const char* data, size_t length)
+@@ -839,11 +1582,23 @@ bool Document::parse(const char* data, size_t length)
  
          if(!readIdentifier(input, buffer))
              return false;
@@ -3553,21 +3724,25 @@ index 183937c..a525afb 100644
 +        const auto localName = localElementName(elementName);
 +        if(localName.empty())
 +            return false;
-+        if(hasNonAscii(elementName))
-+            addCapabilityIssue("unsupported_xml_name");
          SVGElement* element = nullptr;
-         if(ignoring > 0) {
+-        if(ignoring > 0) {
++        if(insideDescription()) {
++            currentElement->markUnrepresentedChild();
++            ++ignoring;
++        } else if(ignoring > 0) {
              ++ignoring;
          } else {
 -            auto id = elementid(buffer);
-+            auto id = elementid(localName);
++            const auto id = elementid(localName);
++            if(!isDescriptiveElement(id) && hasNonAscii(elementName))
++                addCapabilityIssue("unsupported_xml_name");
 +            auto capabilityReason = capabilityReasonForElement(localName, id);
 +            if(!capabilityReason.empty())
 +                addCapabilityIssue(capabilityReason);
              if(id == ElementID::Unknown) {
                  ignoring = 1;
              } else {
-@@ -863,7 +1605,16 @@ bool Document::parse(const char* data, size_t length)
+@@ -863,7 +1618,14 @@ bool Document::parse(const char* data, size_t length)
          }
  
          skipOptionalSpaces(input);
@@ -3579,21 +3754,38 @@ index 183937c..a525afb 100644
 +                return false;
 +            if(!attributeNames.insert(attributeName).second)
 +                return false;
-+            if(hasNonAscii(attributeName))
-+                addCapabilityIssue("unsupported_xml_name");
              skipOptionalSpaces(input);
              if(!skipDelimiter(input, '='))
                  return false;
-@@ -875,17 +1626,49 @@ bool Document::parse(const char* data, size_t length)
+@@ -875,32 +1637,69 @@ bool Document::parse(const char* data, size_t length)
              auto n = input.find(quote);
              if(n == std::string_view::npos)
                  return false;
+-            auto id = PropertyID::Unknown;
+-            if(element != nullptr)
+-                id = propertyid(buffer);
+-            if(id != PropertyID::Unknown) {
+-                decodeText(input.substr(0, n), buffer);
 +            if(input.substr(0, n).find('<') != std::string_view::npos)
 +                return false;
 +            if(!consumeXmlAttribute(attributeName.size(), n))
 +                throw std::length_error("svg_attribute_capacity");
 +            if(!decodeText(input.substr(0, n), buffer, hasDoctype))
 +                return false;
++            input.remove_prefix(n + 1);
++            skipOptionalSpaces(input);
++            if(element == nullptr)
++                continue;
++            const auto id = propertyid(attributeName);
++            if(isDescriptiveElement(element->id())) {
++                // Retain the node and its selector attributes. Its children
++                // and inline declarations do not enter the rendering tree.
++                if(id != PropertyID::Unknown)
++                    retainAttribute(element, id);
++                continue;
++            }
++            if(hasNonAscii(attributeName))
++                addCapabilityIssue("unsupported_xml_name");
 +            const bool shadowedXlinkHref =
 +                attributeName == "xlink:href" && hasHref;
 +            if(attributeName == "href")
@@ -3602,23 +3794,14 @@ index 183937c..a525afb 100644
 +                    && attributeName == "data-lumina-origin"
 +                    && buffer == "image-vectorizer")
 +                m_imageVectorizerOrigin = true;
-             auto id = PropertyID::Unknown;
-             if(element != nullptr)
--                id = propertyid(buffer);
--            if(id != PropertyID::Unknown) {
--                decodeText(input.substr(0, n), buffer);
-+                id = propertyid(attributeName);
 +            auto capabilityReason = capabilityReasonForAttribute(
 +                attributeName, buffer, id != PropertyID::Unknown,
-+                element ? element->id() : ElementID::Unknown,
-+                element == m_rootElement.get());
-+            const bool deferredCssCapability = element != nullptr
-+                && attributeName != "style"
++                element->id(), element == m_rootElement.get());
++            const bool deferredCssCapability = attributeName != "style"
 +                && !capabilityReason.empty()
 +                && isDeferredRenderCapabilityProperty(attributeName)
 +                && element->id() != ElementID::Style;
-+            if(element != nullptr && !capabilityReason.empty()
-+                    && !deferredCssCapability)
++            if(!capabilityReason.empty() && !deferredCssCapability)
 +                addCapabilityIssue(capabilityReason);
 +            if(deferredCssCapability) {
 +                element->setDeferredCapability(
@@ -3634,13 +3817,13 @@ index 183937c..a525afb 100644
                  } else {
 -                    if(id == PropertyID::Id)
 -                        m_rootElement->addElementById(buffer, element);
-+                    if(id == PropertyID::Id && !buffer.empty()
-+                            && !m_rootElement->addElementById(buffer, element))
-+                        addCapabilityIssue("unsupported_duplicate_id");
-                     element->setAttribute(0x1, id, buffer);
+-                    element->setAttribute(0x1, id, buffer);
++                    retainAttribute(element, id);
                  }
              }
-@@ -895,12 +1678,15 @@ bool Document::parse(const char* data, size_t length)
+-
+-            input.remove_prefix(n + 1);
+-            skipOptionalSpaces(input);
          }
  
          if(skipDelimiter(input, '>')) {
@@ -3656,7 +3839,7 @@ index 183937c..a525afb 100644
              if(!skipDelimiter(input, '>'))
                  return false;
              if(ignoring > 0)
-@@ -911,7 +1697,9 @@ bool Document::parse(const char* data, size_t length)
+@@ -911,7 +1710,9 @@ bool Document::parse(const char* data, size_t length)
          return false;
      }
  
@@ -3667,7 +3850,7 @@ index 183937c..a525afb 100644
          return false;
      applyStyleSheet(styleSheet);
      m_rootElement->build();
-@@ -920,14 +1708,41 @@ bool Document::parse(const char* data, size_t length)
+@@ -920,14 +1721,41 @@ bool Document::parse(const char* data, size_t length)
  
  void Document::applyStyleSheet(const std::string& content)
  {
@@ -3738,10 +3921,10 @@ index 74a23a8..ab74699 100644
      Width,
      Word_Spacing,
 diff --git a/source/svgrenderstate.cpp b/source/svgrenderstate.cpp
-index 550d389..ca79a04 100644
+index 550d389..58bba24 100644
 --- a/source/svgrenderstate.cpp
 +++ b/source/svgrenderstate.cpp
-@@ -1,11 +1,271 @@
+@@ -1,11 +1,272 @@
  #include "svgrenderstate.h"
 +#include "svgparserutils.h"
 +#include "lumina_svg_core/recorder/exact_path.h"
@@ -3759,7 +3942,6 @@ index 550d389..ca79a04 100644
 +using recorder::appendExactMove;
 +using recorder::appendExactLine;
 +using recorder::appendExactEllipse;
-+using recorder::inverseTransform;
 +using recorder::parseExactTransform;
 +
 +namespace {
@@ -3990,19 +4172,21 @@ index 550d389..ca79a04 100644
 +    if(element == nullptr || !element->isGraphicsElement()
 +            || !element->hasAttribute(PropertyID::Transform))
 +        return fallback;
-+    const auto* graphics = static_cast<const SVGGraphicsElement*>(element);
-+    const auto floatExplicit = recordingTransformFrom(
-+        graphics->transform().value());
-+    PaintTransform inverseExplicit;
-+    if(!inverseTransform(floatExplicit, inverseExplicit))
++    // LunaSVG still uses this layout matrix for renderability and clipping.
++    // Propagate overflow so the kernel can reject the incomplete recording.
++    if(!std::isfinite(fallback.a) || !std::isfinite(fallback.b)
++            || !std::isfinite(fallback.c) || !std::isfinite(fallback.d)
++            || !std::isfinite(fallback.e) || !std::isfinite(fallback.f))
 +        return fallback;
++    const auto* graphics = static_cast<const SVGGraphicsElement*>(element);
 +    PaintTransform exactExplicit;
 +    if(!parseExactTransform(
 +            element->getAttribute(PropertyID::Transform), exactExplicit))
 +        return fallback;
-+    const auto remainder = composeRecordingTransforms(
-+        inverseExplicit, fallback);
-+    return composeRecordingTransforms(exactExplicit, remainder);
++    // Extract the layout contribution directly. A float inverse multiplied
++    // by its original matrix is already enough to perturb exact rotations.
++    return composeRecordingTransforms(
++        exactExplicit, recordingTransformFrom(graphics->contentTransform()));
 +}
 +
  SVGBlendInfo::SVGBlendInfo(const SVGElement* element)
@@ -4013,7 +4197,7 @@ index 550d389..ca79a04 100644
  {
  }
  
-@@ -27,6 +287,44 @@ bool SVGRenderState::hasCycleReference(const SVGElement* element) const
+@@ -27,6 +288,44 @@ bool SVGRenderState::hasCycleReference(const SVGElement* element) const
  
  void SVGRenderState::beginGroup(const SVGBlendInfo& blendInfo)
  {
@@ -4058,7 +4242,7 @@ index 550d389..ca79a04 100644
      auto requiresCompositing = blendInfo.requiresCompositing(m_mode);
      if(requiresCompositing) {
          auto boundingBox = m_currentTransform.mapRect(m_element->paintBoundingBox());
-@@ -43,6 +341,29 @@ void SVGRenderState::beginGroup(const SVGBlendInfo& blendInfo)
+@@ -43,6 +342,29 @@ void SVGRenderState::beginGroup(const SVGBlendInfo& blendInfo)
  
  void SVGRenderState::endGroup(const SVGBlendInfo& blendInfo)
  {
@@ -4088,7 +4272,7 @@ index 550d389..ca79a04 100644
      if(m_canvas == m_parent->canvas()) {
          m_canvas->restore();
          return;
-@@ -58,4 +379,228 @@ void SVGRenderState::endGroup(const SVGBlendInfo& blendInfo)
+@@ -58,4 +380,228 @@ void SVGRenderState::endGroup(const SVGBlendInfo& blendInfo)
      m_parent->m_canvas->blendCanvas(*m_canvas, BlendMode::Src_Over, opacity);
  }
  

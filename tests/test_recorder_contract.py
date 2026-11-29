@@ -12,6 +12,159 @@ import lumina_svg_core
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
+@pytest.mark.parametrize("tag", ["metadata", "title", "desc"])
+@pytest.mark.parametrize("prefix", ["", "s:"])
+def test_descriptive_subtrees_leave_paint_and_references_intact(
+    tag: str, prefix: str,
+) -> None:
+    start = (
+        "<svg xmlns='http://www.w3.org/2000/svg' "
+        "xmlns:s='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+        "<style>use { fill: blue; }</style>"
+    )
+    description = (
+        f"<{prefix}{tag} xmlns:m='urn:metadata'>"
+        "Text &amp; <![CDATA[<rect/>]]>"
+        "<m:说明><style>use { fill: red; }</style>"
+        "<rect id='shape' width='1000' height='1000'/>"
+        "</m:说明>"
+        f"</{prefix}{tag}>"
+    )
+    end = (
+        "<defs><rect id='shape' width='4' height='3'/></defs>"
+        "<use href='#shape'/><rect x='5' width='2' height='3'/></svg>"
+    )
+    expected = lumina_svg_core.record_paint_commands_svg(start + end)
+    actual = lumina_svg_core.record_paint_commands_svg(start + description + end)
+
+    assert actual.status == expected.status == "supported", actual.reason_code
+    assert actual.viewport == expected.viewport
+    assert len(actual.commands) == len(expected.commands) == 2
+    for command, reference in zip(actual.commands, expected.commands, strict=True):
+        assert command.source_index == reference.source_index
+        assert command.rgba == reference.rgba
+        assert command.path_points == reference.path_points
+
+    analysis = lumina_svg_core.analyze_svg_svg(start + description + end, 10.0, 0.02)
+    assert analysis.status == "supported", analysis.reason_code
+    assert analysis.raw.draw_indices.tolist() == [0, 1]
+    assert analysis.bbox == (0.0, 0.0, 10.0, 10.0)
+
+
+@pytest.mark.parametrize(("combinator", "intervening"), [("+", ""), ("~", "<title/>")])
+def test_descriptive_element_is_visible_to_sibling_css_selectors(
+    combinator: str, intervening: str,
+) -> None:
+    recording = lumina_svg_core.record_paint_commands_svg(
+        "<svg viewBox='0 0 10 10'>"
+        f"<style>metadata#label:not(:empty) {combinator} rect {{ fill: blue; }}</style>"
+        f"<metadata id='label'><note/></metadata>{intervening}"
+        "<rect width='4' height='3'/></svg>"
+    )
+
+    assert recording.status == "supported", recording.reason_code
+    assert len(recording.commands) == 1
+    assert recording.commands[0].rgba == (0, 0, 255, 255)
+
+
+def test_descriptive_child_does_not_replace_a_clip_use_instance() -> None:
+    analysis = lumina_svg_core.analyze_svg_svg(
+        "<svg viewBox='0 0 10 10'>"
+        "<defs><rect id='shape' width='4' height='3'/>"
+        "<clipPath id='c'><use href='#shape'><desc>Clip</desc></use></clipPath>"
+        "</defs><rect width='10' height='10' clip-path='url(#c)'/></svg>",
+        10.0, 0.02,
+    )
+
+    assert analysis.status == "supported", analysis.reason_code
+    assert analysis.raw.component_count == 1
+
+
+def test_descriptive_subtree_still_requires_well_formed_xml() -> None:
+    recording = lumina_svg_core.record_paint_commands_svg(
+        "<svg viewBox='0 0 10 10'><metadata xmlns:m='urn:metadata'>"
+        "<m:child></m:other></metadata><rect width='4' height='3'/></svg>"
+    )
+
+    assert recording.status == "invalid"
+    assert recording.reason_code == "invalid_svg"
+    assert recording.commands == ()
+
+
+def test_foreign_metadata_element_is_not_an_svg_description() -> None:
+    recording = lumina_svg_core.record_paint_commands_svg(
+        "<svg viewBox='0 0 10 10' xmlns:m='urn:metadata'>"
+        "<m:metadata/><rect width='4' height='3'/></svg>"
+    )
+
+    assert recording.status == "unsupported"
+    assert recording.reason_code == "unsupported_namespace"
+
+
+@pytest.mark.parametrize(
+    ("transform", "matrix"),
+    [
+        ("rotate(90)", (0, 1, -1, 0, 0, 0)),
+        ("rotate(180)", (-1, 0, 0, -1, 0, 0)),
+        ("rotate(270)", (0, -1, 1, 0, 0, 0)),
+        ("rotate(-90, 2, 3)", (0, -1, 1, 0, -1, 5)),
+        ("rotate(360, 2, 3)", (1, 0, 0, 1, 0, 0)),
+        ("rotate(450)", (0, 1, -1, 0, 0, 0)),
+        ("rotate(90, 2, 3) " * 4, (1, 0, 0, 1, 0, 0)),
+    ],
+)
+def test_quarter_turn_transforms_record_exact_matrices(
+    transform: str, matrix: tuple[int, ...],
+) -> None:
+    recording = lumina_svg_core.record_paint_commands_svg(
+        f"<svg viewBox='0 0 10 10'><g transform='{transform}'>"
+        "<rect width='4' height='3'/></g></svg>"
+    )
+
+    assert recording.status == "supported", recording.reason_code
+    assert recording.commands[0].matrix == matrix
+
+
+def test_quarter_turn_composes_exactly_with_nested_viewbox() -> None:
+    recording = lumina_svg_core.record_paint_commands_svg(
+        "<svg viewBox='0 0 100 100'>"
+        "<svg x='12' y='4' width='20' height='10' viewBox='0 0 10 5' "
+        "transform='rotate(90)'><rect width='10' height='5'/></svg>"
+        "</svg>"
+    )
+
+    assert recording.status == "supported", recording.reason_code
+    assert [command.kind for command in recording.commands] == [
+        "clip_begin", "fill", "clip_end",
+    ]
+    assert recording.commands[0].matrix == (0, 2, -2, 0, -4, 12)
+    assert recording.commands[1].matrix == (0, 2, -2, 0, -4, 12)
+
+
+def test_near_quarter_turn_retains_its_nonorthogonal_transform() -> None:
+    recording = lumina_svg_core.record_paint_commands_svg(
+        "<svg viewBox='0 0 10 10'><rect width='4' height='3' "
+        "transform='rotate(90.00000000000003)'/></svg>"
+    )
+
+    assert recording.status == "supported", recording.reason_code
+    assert recording.commands[0].matrix[0] < 0.0
+
+
+def test_equivalent_quarter_turn_arc_axes_lower_to_identical_curves() -> None:
+    def record(angle: int):
+        return lumina_svg_core.record_paint_commands_svg(
+            f"<svg viewBox='0 0 10 10'><path d='M0 2 A3 10 {angle} 0 1 8 6"
+            "L0 6Z'/></svg>"
+        )
+
+    first, second = record(90), record(-270)
+    assert first.status == second.status == "supported"
+    assert "cubic_to" in first.commands[0].path_verbs
+    assert first.commands[0].path_verbs == second.commands[0].path_verbs
+    assert first.commands[0].path_points == second.commands[0].path_points
+
+
 def test_file_apis_accept_unicode_path_components(tmp_path: Path) -> None:
     svg_path = tmp_path / "中文-🐉" / "图像-😀.svg"
     svg_path.parent.mkdir()

@@ -1583,6 +1583,22 @@ SourceBounds exactFillBounds(
     return bounds;
 }
 
+bool isClosedStrokeContour(const lunasvg::PaintCommand& command,
+                           const SourceBounds& centerlineBounds)
+{
+    using Verb = lunasvg::PaintPathVerb;
+    const auto& verbs = command.path_verbs;
+    return command.stroke.dash_array.empty()
+        && (centerlineBounds.max_x > centerlineBounds.min_x
+            || centerlineBounds.max_y > centerlineBounds.min_y)
+        && verbs.size() >= 3
+        && verbs.front() == Verb::MoveTo
+        && verbs.back() == Verb::Close
+        && std::all_of(verbs.begin() + 1, verbs.end() - 1, [](Verb verb) {
+            return verb == Verb::LineTo || verb == Verb::CubicTo;
+        });
+}
+
 SourceBounds exactPaintBounds(const lunasvg::PaintCommand& command,
                               ComplexityBudget& complexityBudget)
 {
@@ -1605,8 +1621,10 @@ SourceBounds exactPaintBounds(const lunasvg::PaintCommand& command,
         if(hasDrawSegment && bounds.finiteExtent()
                 && geometryCommand.stroke.line_join
                     == lunasvg::PaintLineJoin::Round
-                && geometryCommand.stroke.line_cap
-                    == lunasvg::PaintLineCap::Round) {
+                && (geometryCommand.stroke.line_cap == lunasvg::PaintLineCap::Round
+                    || isClosedStrokeContour(geometryCommand, bounds))) {
+            // A solid closed contour uses round joins with no end caps. Its
+            // stroke has the same axis support as the round-capped case.
             const double radius = std::abs(
                 static_cast<double>(geometryCommand.stroke.width)) * 0.5;
             const auto& matrix = geometryCommand.transform;
@@ -4453,6 +4471,17 @@ CompositedPaths compositePaints(const std::vector<PaintGeometry>& paints,
     return composited;
 }
 
+bool sameViewportExtent(double viewportExtent, double unionExtent)
+{
+    if(!isPositiveFinite(viewportExtent) || !isPositiveFinite(unionExtent))
+        return false;
+    // Measure roundoff in the viewport's own units. A coordinate or
+    // physical tolerance could absorb genuine overflow on a small canvas.
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    return unionExtent <= std::nextafter(
+        std::nextafter(viewportExtent, infinity), infinity);
+}
+
 std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
                                           double targetWidthMm,
                                           double toleranceMm)
@@ -4535,16 +4564,16 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
     includeViewport(viewportBounds, recording.viewport);
     auto viewportAndPaintBounds = viewportBounds;
     viewportAndPaintBounds.include(boundsPlan.clipped_paint_bounds);
+    const double viewportWidth = viewportBounds.valid()
+        ? viewportBounds.max_x - viewportBounds.min_x : 0.0;
     const bool viewportDeterminesDimensions = viewportBounds.valid()
-        && viewportAndPaintBounds.max_x - viewportAndPaintBounds.min_x
-            == viewportBounds.max_x - viewportBounds.min_x
-        && viewportAndPaintBounds.max_y - viewportAndPaintBounds.min_y
-            == viewportBounds.max_y - viewportBounds.min_y;
+        && sameViewportExtent(viewportWidth,
+            viewportAndPaintBounds.max_x - viewportAndPaintBounds.min_x)
+        && sameViewportExtent(viewportBounds.max_y - viewportBounds.min_y,
+            viewportAndPaintBounds.max_y - viewportAndPaintBounds.min_y);
     if(needsClipBoundsPass && viewportDeterminesDimensions) {
-        // The budgeted bounds result is between the viewport and this union.
-        // Equal computed extents fix its final dimensions without replaying
-        // curves on the much finer sizing grid. Keep the union's origin too:
-        // a transform can leave a sub-ULP overhang without changing the size.
+        // The viewport and this union bracket the final dimensions. Keep
+        // the union's origin and extents, including transform roundoff.
         // Final replay still applies every clip and records fragment census.
         sourceBounds = viewportAndPaintBounds;
     } else if(needsClipBoundsPass) {
@@ -4563,71 +4592,82 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
             std::abs(boundsPlan.coordinate_bounds.max_x),
             std::abs(boundsPlan.coordinate_bounds.max_y),
         });
-        const double sizingGridStep = std::max(
+        const double minimumSizingGridStep = std::max(
             coordinateSpan / 1.0e13,
             coordinateMagnitude
                 * std::numeric_limits<double>::epsilon() * 16.0);
-        if(!isPositiveFinite(sizingGridStep)
+        if(!isPositiveFinite(minimumSizingGridStep)
                 || !std::isfinite(boundsPlan.minimum_paint_extent)
-                || sizingGridStep * 4096.0
+                || minimumSizingGridStep * 4096.0
                     > boundsPlan.minimum_paint_extent) {
             result->status = "unsupported";
             result->reason_code = "unsupported_clip_dynamic_range";
             return result;
         }
-        // The sizing pass only derives a conservative scale upper bound for
-        // the budgeted bounds pass. It never contributes coordinates or a
-        // bbox to the returned result.
-        const PhysicalDomain sizingDomain{
-            boundsPlan.coordinate_bounds.min_x,
-            boundsPlan.coordinate_bounds.min_y,
-            1.0,
-            sizingGridStep,
-            sizingGridStep,
-            sizingGridStep / std::sqrt(2.0),
-            nullptr,
-            &complexityBudget,
-        };
-        auto sizingReplay = replayPaintCommands(
-            recording.commands, sizingDomain);
-        if(!sizingReplay.reason_code.empty()) {
-            result->reason_code = sizingReplay.reason_code;
-            return result;
-        }
-        if(sizingReplay.paints.size() != boundsPlan.paint_bounds.size()) {
-            result->reason_code = "native_geometry_error";
-            return result;
-        }
-        if(!hasNonEmptyPaint(sizingReplay.paints)) {
-            result->status = "unsupported";
-            result->reason_code = "unsupported_clipped_geometry";
-            return result;
-        }
-        const auto sizingBounds = sourceBoundsForPaints(
-            sizingReplay.paints, sizingDomain);
-        const double sizingBoundaryError = sizingGridStep
-            * (2.0 + std::sqrt(2.0));
-        const double sizingWidthLowerBound =
-            sizingBounds.max_x - sizingBounds.min_x
-            - 2.0 * sizingBoundaryError;
-        if(!isPositiveFinite(sizingWidthLowerBound)) {
-            result->status = "unsupported";
-            result->reason_code = "unsupported_clip_dynamic_range";
-            return result;
-        }
-        const double boundsScaleUpperBound =
-            targetWidthMm / sizingWidthLowerBound;
         const double boundsFlatteningBudgetMm = toleranceMm * 0.05;
         const double boundsGridQuantizationBudgetMm = toleranceMm * 0.03;
         const double boundsStrokeQuantizationBudgetMm = toleranceMm * 0.02;
         const double boundsGridStepMm =
             boundsGridQuantizationBudgetMm * std::sqrt(2.0);
-        if(!isPositiveFinite(boundsScaleUpperBound)
-                || coordinateSpan * boundsScaleUpperBound / boundsGridStepMm
-                    > 1.0e15) {
-            result->status = "unsupported";
-            result->reason_code = "unsupported_clip_dynamic_range";
-            return result;
+        double boundsScaleUpperBound = 0.0;
+        // Sizing supplies a lower width bound for the physical bounds pass.
+        // Narrow intersections can still use the original finest grid.
+        for(double sizingGridStep = std::max(
+                coordinateSpan * 1.0e-4, minimumSizingGridStep);;
+                sizingGridStep = std::max(
+                    sizingGridStep * 0.1, minimumSizingGridStep)) {
+            const bool atFinestGrid = sizingGridStep == minimumSizingGridStep;
+            const PhysicalDomain sizingDomain{
+                boundsPlan.coordinate_bounds.min_x,
+                boundsPlan.coordinate_bounds.min_y,
+                1.0,
+                sizingGridStep,
+                sizingGridStep,
+                sizingGridStep / std::sqrt(2.0),
+                nullptr,
+                &complexityBudget,
+            };
+            const auto sizingReplay = replayPaintCommands(
+                recording.commands, sizingDomain);
+            if(!sizingReplay.reason_code.empty()) {
+                result->reason_code = sizingReplay.reason_code;
+                return result;
+            }
+            if(sizingReplay.paints.size() != boundsPlan.paint_bounds.size()) {
+                result->reason_code = "native_geometry_error";
+                return result;
+            }
+            GridBounds sizingBounds;
+            for(const auto& paint : sizingReplay.paints)
+                sizingBounds.include(paint.bounds);
+            if(sizingBounds.valid) {
+                // Measure the span in the grid domain, where a large
+                // source origin cannot round away a narrow width.
+                const double rawWidth = (sizingBounds.max_x - sizingBounds.min_x)
+                    * sizingGridStep;
+                const double sizingBoundaryError = sizingGridStep
+                    * (2.0 + std::sqrt(2.0));
+                const double widthLowerBound = std::max(
+                    viewportWidth, rawWidth - 2.0 * sizingBoundaryError);
+                if(isPositiveFinite(widthLowerBound)
+                        && (atFinestGrid || widthLowerBound
+                            >= 0.95 * std::max(rawWidth, viewportWidth))) {
+                    const double scale = targetWidthMm / widthLowerBound;
+                    if(isPositiveFinite(scale)
+                            && coordinateSpan * scale / boundsGridStepMm
+                                <= 1.0e15) {
+                        boundsScaleUpperBound = scale;
+                        break;
+                    }
+                }
+            }
+            if(atFinestGrid) {
+                result->status = "unsupported";
+                result->reason_code = sizingBounds.valid
+                    ? "unsupported_clip_dynamic_range"
+                    : "unsupported_clipped_geometry";
+                return result;
+            }
         }
         const PhysicalDomain boundsDomain{
             boundsPlan.coordinate_bounds.min_x,
@@ -4782,6 +4822,9 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
     auto programNodes = std::move(replay.program_nodes);
     const bool alphaCompositingRequired = requiresAlphaCompositing(
         recording.commands);
+    // Replay has consumed the source curves. Release them before retaining
+    // both raw and composited polygon buffers.
+    recording.commands.clear();
     const double maximumRecordedBoundaryErrorSource =
         maximumRelevantBoundaryErrorSource(
             topologyTrace, sourceBounds, recording.viewport);
@@ -4860,13 +4903,14 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
         for(size_t index = 0; index < paints.size(); ++index) {
             if(opaqueComposite.visible[index].empty())
                 continue;
-            auto visible = paints[index];
+            auto visible = std::move(paints[index]);
             visible.paths = std::move(opaqueComposite.visible[index]);
             visible.bounds = pathsBounds(visible.paths);
             visiblePaints.emplace_back(std::move(visible));
         }
         silhouettePaths = std::move(opaqueComposite.silhouette);
     }
+    paints.clear();
     const auto exportStarted = std::chrono::steady_clock::now();
     result->composite_seconds = std::chrono::duration<double>(
         exportStarted - compositeStarted).count();

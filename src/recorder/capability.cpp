@@ -14,6 +14,11 @@ namespace lumina_svg_core::recorder {
 
 using namespace detail;
 
+bool isDescriptiveElement(std::string_view localName)
+{
+    return localName == "metadata" || localName == "title" || localName == "desc";
+}
+
 bool hasPrefix(std::string_view value, std::string_view prefix)
 {
     return value.size() >= prefix.size()
