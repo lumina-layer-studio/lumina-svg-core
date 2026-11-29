@@ -30,23 +30,6 @@ static PaintTransform rawMultiply(const PaintTransform& left,
     };
 }
 
-bool inverseTransform(const PaintTransform& value, PaintTransform& inverse)
-{
-    const double determinant = value.a * value.d - value.b * value.c;
-    if(!std::isfinite(determinant) || determinant == 0.0)
-        return false;
-    const double scale = 1.0 / determinant;
-    inverse = {
-        value.d * scale,
-        -value.b * scale,
-        -value.c * scale,
-        value.a * scale,
-        (value.c * value.f - value.d * value.e) * scale,
-        (value.b * value.e - value.a * value.f) * scale,
-    };
-    return true;
-}
-
 static void skipTransformSpaces(std::string_view& input)
 {
     while(!input.empty() && IS_WS(input.front()))
@@ -91,13 +74,29 @@ static PaintTransform scaled(double x, double y)
     return {x, 0, 0, y, 0, 0};
 }
 
-static PaintTransform rotated(double degrees)
+RotationCoefficients rotationCoefficients(double degrees)
 {
+    // Keep exact quarter turns in degrees, where the cardinal values are
+    // representable and need no floating-point approximation of pi.
+    const double angle = std::remainder(degrees, 360.0);
+    if(angle == 0.0)
+        return {1.0, 0.0};
+    if(angle == 90.0)
+        return {0.0, 1.0};
+    if(angle == -90.0)
+        return {0.0, -1.0};
+    if(std::abs(angle) == 180.0)
+        return {-1.0, 0.0};
+
     constexpr double RADIANS_PER_DEGREE =
         3.141592653589793238462643383279502884 / 180.0;
-    const double radians = degrees * RADIANS_PER_DEGREE;
-    const double cosine = std::cos(radians);
-    const double sine = std::sin(radians);
+    const double radians = angle * RADIANS_PER_DEGREE;
+    return {std::cos(radians), std::sin(radians)};
+}
+
+static PaintTransform rotated(double degrees)
+{
+    const auto [cosine, sine] = rotationCoefficients(degrees);
     return {cosine, sine, -sine, cosine, 0, 0};
 }
 

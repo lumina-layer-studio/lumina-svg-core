@@ -143,8 +143,8 @@ def test_next_release_declares_matching_034_versions() -> None:
     )
     cmake = (PACKAGE_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 
-    assert metadata["project"]["version"] == "0.3.4"
-    assert "project(lumina_svg_core VERSION 0.3.4 " in cmake
+    assert metadata["project"]["version"] == "0.3.5"
+    assert "project(lumina_svg_core VERSION 0.3.5 " in cmake
 
 
 def test_release_workflow_pins_actions_to_immutable_commits() -> None:

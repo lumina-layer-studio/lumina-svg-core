@@ -73,6 +73,7 @@ void flattenCubic(const LocalPoint& start, const LocalPoint& control1,
     }
     if(depth >= 32 || !(arcLengthErrorBudget > 0.0))
         throw StrokeInputPrecisionError("cubic_flattening_depth");
+    complexityBudget.subdivideCurve();
     const LocalPoint p01{(start.x + control1.x) * 0.5,
                          (start.y + control1.y) * 0.5};
     const LocalPoint p12{(control1.x + control2.x) * 0.5,
@@ -158,6 +159,7 @@ std::vector<LocalSubpath> flattenPath(const lunasvg::PaintCommand& command,
                 complexityBudget.consumeGeneratedPoints();
                 currentSubpath.points.push_back(currentPoint);
             }
+            complexityBudget.beginCurve();
             flattenCubic(currentPoint, control1, control2, end,
                          tolerance, cubicArcLengthErrorBudget, 0,
                          currentSubpath.points,

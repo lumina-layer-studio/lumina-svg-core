@@ -13,12 +13,16 @@ struct TransformPrecisionEstimate {
     double translation{0};
 };
 
+struct RotationCoefficients {
+    double cosine;
+    double sine;
+};
+
+RotationCoefficients rotationCoefficients(double degrees);
 uint32_t computeTransformOperationCount(std::string_view value);
 TransformPrecisionEstimate computeTransformPrecisionEstimate(std::string_view value);
 lunasvg::PaintTransform composeRecordingTransforms(
     const lunasvg::PaintTransform& parent, const lunasvg::PaintTransform& local);
-bool inverseTransform(const lunasvg::PaintTransform& value,
-                      lunasvg::PaintTransform& inverse);
 bool parseExactTransform(std::string_view input, lunasvg::PaintTransform& result);
 
 } // namespace lumina_svg_core::recorder

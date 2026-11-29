@@ -12,6 +12,11 @@ basic shapes, SVG path arcs, nested SVG viewports, root layout/transforms,
 marker paints and marker viewport clipping. Stroke operations include caps,
 joins, supported dash patterns, and non-scaling strokes.
 
+SVG `<metadata>`, `<title>`, and `<desc>` are non-rendering elements. Their
+nodes participate in structural CSS selectors. Descendants, including foreign
+namespace content, contribute no paint, stylesheets, or geometry IDs.
+Descriptive content still undergoes XML validation.
+
 Solid-paint alpha and isolated object/group opacity use normal source-over
 compositing in premultiplied sRGB. The root canvas is transparent. Composites
 retain ordered contributor identities and weights. Fully opaque documents use
@@ -38,12 +43,27 @@ that error contract. Precision that cannot be established returns
 `unsupported_input_precision`; the engine does not silently enlarge the
 tolerance or apply a minimum-area feature filter.
 
-When conservative clipped-paint bounds cannot enlarge the recorded viewport's
-computed width or height, that viewport already determines the output
-dimensions. Analysis keeps the union of those bounds and skips the discarded
-curve-sizing replay. Actual clipping, final numerical checks, and fragment
-diagnostics still run. Documents without a usable viewport, or with paint that
-enlarges it, retain the clip-aware bounds calculation.
+Transforms and arc axes use exact rotation coefficients at multiples of 90
+degrees. When each dimension of the union of the viewport and conservative
+clipped-paint bounds is within two representable increments of the viewport,
+analysis keeps that union and skips the sizing replay. Other clipped documents
+estimate a lower width bound on a coarse grid and refine it as needed for
+narrow intersections. The final bounds calculation and replay still use the
+physical tolerance and retain fragment diagnostics.
+
+Clip sizing excludes paint whose source bounds miss the clip and compound
+fills whose recorded edges cancel exactly. Even-odd counts edge parity and
+nonzero counts signed edge multiplicities. The proof requires matching
+recorded segments and control points. An explicit viewport supplies a lower
+width bound even when the current grid resolves no paint.
+
+Sizing, physical bounds, and replay limit subdivisions per curve. Each sizing
+trial has its own allowance. Physical bounds and final replay share a work
+allowance that grows with the number of recorded curves, including across
+parallel workers. Exhausting a subdivision budget returns
+`unsupported_clip_dynamic_range` for clipped documents and
+`unsupported_complexity` for unclipped documents. The requested tolerance is
+preserved.
 
 Malformed XML, file errors, invalid numeric state, actual allocation failures,
 and recursion cycles still fail. Desktop input is not rejected merely because

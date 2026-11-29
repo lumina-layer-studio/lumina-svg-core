@@ -1,6 +1,7 @@
 #ifndef LUMINA_SVG_CORE_COMPLEXITY_BUDGET_H
 #define LUMINA_SVG_CORE_COMPLEXITY_BUDGET_H
 
+#include <atomic>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -18,10 +19,51 @@ public:
         : std::runtime_error(std::move(reason)) {}
 };
 
-// Tracks actual geometry work only to catch size_t overflow. It does not
-// impose an input, memory, or execution budget and is never an admission gate.
+class CurveSubdivisionLimitError : public ComplexityLimitError {
+public:
+    CurveSubdivisionLimitError() : ComplexityLimitError("curve_subdivision_limit") {}
+};
+
+// A replay and its workers share the same subdivision allowance. Charge
+// before splitting, while the generated vertices are still unallocated.
+class CurveSubdivisionBudget {
+public:
+    CurveSubdivisionBudget(size_t totalLimit, size_t perCurveLimit)
+        : m_remaining(totalLimit), m_perCurveLimit(perCurveLimit) {}
+
+    size_t remaining() const
+    {
+        return m_remaining.load(std::memory_order_relaxed);
+    }
+
+    size_t perCurveLimit() const { return m_perCurveLimit; }
+
+    // Replay can restore the allowance after all speculative workers join.
+    void restore(size_t remaining)
+    {
+        m_remaining.store(remaining, std::memory_order_relaxed);
+    }
+
+    void consume(size_t count)
+    {
+        size_t available = remaining();
+        do {
+            if(count > available)
+                throw CurveSubdivisionLimitError();
+        } while(!m_remaining.compare_exchange_weak(
+            available, available - count, std::memory_order_relaxed));
+    }
+
+private:
+    std::atomic<size_t> m_remaining;
+    const size_t m_perCurveLimit;
+};
+
 class ComplexityBudget {
 public:
+    explicit ComplexityBudget(CurveSubdivisionBudget& subdivisionBudget)
+        : m_subdivisionBudget(&subdivisionBudget) {}
+
     void consumeGeneratedPoints(size_t count = 1)
     {
         consume(m_generatedPoints, count, "generated_points");
@@ -30,6 +72,24 @@ public:
     void ensureGeneratedPointCapacity(size_t count) const
     {
         ensure(m_generatedPoints, count);
+    }
+
+    CurveSubdivisionBudget& curveSubdivisions() const
+    {
+        return *m_subdivisionBudget;
+    }
+
+    void beginCurve()
+    {
+        m_curveSubdivisions = 0;
+    }
+
+    void subdivideCurve()
+    {
+        if(m_curveSubdivisions == m_subdivisionBudget->perCurveLimit())
+            throw CurveSubdivisionLimitError();
+        m_subdivisionBudget->consume(1);
+        ++m_curveSubdivisions;
     }
 
     void consumeGeneratedRings(size_t count = 1)
@@ -104,6 +164,8 @@ private:
         current += additional;
     }
 
+    CurveSubdivisionBudget* m_subdivisionBudget;
+    size_t m_curveSubdivisions{0};
     size_t m_generatedPoints{0};
     size_t m_generatedRings{0};
     size_t m_booleanInputPoints{0};

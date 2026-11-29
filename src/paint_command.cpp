@@ -1,4 +1,5 @@
 #include "lumina_svg_core/paint_command.h"
+#include "lumina_svg_core/recorder/capability.h"
 
 #include <algorithm>
 #include <array>
@@ -468,8 +469,12 @@ NamespaceValidation validateNamespaceBindings(std::string_view svg)
     };
     std::unordered_map<std::string_view, std::string_view> bindings;
     bindings.emplace("xml", XML_NAMESPACE);
-    std::vector<std::vector<NamespaceChange>> namespaceScopes;
-    std::vector<std::string_view> openElementNames;
+    struct Scope {
+        std::string_view name;
+        std::vector<NamespaceChange> changes;
+        bool descriptive;
+    };
+    std::vector<Scope> scopes;
     bool unsupportedNamespaceSeen = false;
     const auto restoreBindings = [&bindings](
         const std::vector<NamespaceChange>& changes) {
@@ -525,21 +530,17 @@ NamespaceValidation validateNamespaceBindings(std::string_view svg)
             const auto closingNameValidation = validateXmlName(closingName);
             if(closingNameValidation == XmlNameValidation::Invalid)
                 return NamespaceValidation::Invalid;
-            if(closingNameValidation == XmlNameValidation::NonAscii)
+            if(!qNamePrefix(closingName).has_value()
+                    || scopes.empty() || scopes.back().name != closingName)
+                return NamespaceValidation::Invalid;
+            if(closingNameValidation == XmlNameValidation::NonAscii
+                    && !scopes.back().descriptive)
                 return NamespaceValidation::UnsupportedXmlName;
-            if(!qNamePrefix(closingName).has_value())
-                return NamespaceValidation::Invalid;
-            if(openElementNames.empty()
-                    || openElementNames.back() != closingName)
-                return NamespaceValidation::Invalid;
             const auto end = svg.find('>', cursor);
             if(end == std::string_view::npos)
                 return NamespaceValidation::Supported;
-            openElementNames.pop_back();
-            if(namespaceScopes.empty())
-                return NamespaceValidation::Invalid;
-            restoreBindings(namespaceScopes.back());
-            namespaceScopes.pop_back();
+            restoreBindings(scopes.back().changes);
+            scopes.pop_back();
             offset = end + 1;
             continue;
         }
@@ -550,15 +551,13 @@ NamespaceValidation validateNamespaceBindings(std::string_view svg)
         const auto tagNameValidation = validateXmlName(tag.name);
         if(tagNameValidation == XmlNameValidation::Invalid)
             return NamespaceValidation::Invalid;
-        if(tagNameValidation == XmlNameValidation::NonAscii)
-            return NamespaceValidation::UnsupportedXmlName;
+        bool nonAsciiName = tagNameValidation == XmlNameValidation::NonAscii;
         for(const auto& attribute : tag.attributes) {
             const auto attributeNameValidation =
                 validateXmlName(attribute.name);
             if(attributeNameValidation == XmlNameValidation::Invalid)
                 return NamespaceValidation::Invalid;
-            if(attributeNameValidation == XmlNameValidation::NonAscii)
-                return NamespaceValidation::UnsupportedXmlName;
+            nonAsciiName |= attributeNameValidation == XmlNameValidation::NonAscii;
         }
         std::vector<NamespaceChange> changes;
         const auto bindPrefix = [&bindings, &changes](
@@ -572,6 +571,7 @@ NamespaceValidation validateNamespaceBindings(std::string_view svg)
             });
             bindings.insert_or_assign(prefix, uri);
         };
+        bool noncanonicalXlink = false;
         for(const auto& attribute : tag.attributes) {
             if(attribute.name == "xmlns") {
                 bindPrefix(std::string_view{}, attribute.value);
@@ -592,7 +592,7 @@ NamespaceValidation validateNamespaceBindings(std::string_view svg)
             } else if(declaredPrefix == "xlink"
                     && !namespaceUriEquals(
                         attribute.value, XLINK_NAMESPACE)) {
-                unsupportedNamespaceSeen = true;
+                noncanonicalXlink = true;
             }
             bindPrefix(declaredPrefix, attribute.value);
         }
@@ -600,18 +600,21 @@ NamespaceValidation validateNamespaceBindings(std::string_view svg)
         const auto elementPrefix = qNamePrefix(tag.name);
         if(!elementPrefix.has_value())
             return NamespaceValidation::Invalid;
-        if(elementPrefix->empty()) {
-            const auto defaultBinding = bindings.find(std::string_view{});
-            if(defaultBinding != bindings.end()
-                    && !namespaceUriEquals(
-                        defaultBinding->second, SVG_NAMESPACE))
-                unsupportedNamespaceSeen = true;
-        } else {
-            const auto binding = bindings.find(*elementPrefix);
-            if(binding == bindings.end())
-                return NamespaceValidation::Invalid;
-            if(!namespaceUriEquals(binding->second, SVG_NAMESPACE))
-                unsupportedNamespaceSeen = true;
+        const auto elementBinding = bindings.find(*elementPrefix);
+        if(elementBinding == bindings.end() && !elementPrefix->empty())
+            return NamespaceValidation::Invalid;
+        const bool inSvgNamespace = elementBinding == bindings.end()
+            || namespaceUriEquals(elementBinding->second, SVG_NAMESPACE);
+        const auto localName = tag.name.substr(
+            elementPrefix->empty() ? 0 : elementPrefix->size() + 1);
+        const bool descriptive = (!scopes.empty() && scopes.back().descriptive)
+            || (inSvgNamespace && recorder::isDescriptiveElement(localName));
+        // Bound foreign namespaces and Unicode names are valid inside a
+        // description, where no element or attribute is rendered.
+        if(!descriptive) {
+            if(nonAsciiName)
+                return NamespaceValidation::UnsupportedXmlName;
+            unsupportedNamespaceSeen |= !inSvgNamespace || noncanonicalXlink;
         }
         for(const auto& attribute : tag.attributes) {
             if(attribute.name == "xmlns"
@@ -625,20 +628,15 @@ NamespaceValidation validateNamespaceBindings(std::string_view svg)
             const auto binding = bindings.find(*attributePrefix);
             if(binding == bindings.end())
                 return NamespaceValidation::Invalid;
-            if(*attributePrefix == "xlink"
-                    && !namespaceUriEquals(
-                        binding->second, XLINK_NAMESPACE))
-                unsupportedNamespaceSeen = true;
-            if(*attributePrefix != "xlink"
-                    && namespaceUriEquals(
-                        binding->second, XLINK_NAMESPACE))
+            if(!descriptive
+                    && ((*attributePrefix == "xlink")
+                        != namespaceUriEquals(binding->second, XLINK_NAMESPACE)))
                 unsupportedNamespaceSeen = true;
         }
         if(tag.self_closing) {
             restoreBindings(changes);
         } else {
-            namespaceScopes.push_back(std::move(changes));
-            openElementNames.push_back(tag.name);
+            scopes.push_back({tag.name, std::move(changes), descriptive});
         }
         offset = tag.end + 1;
     }

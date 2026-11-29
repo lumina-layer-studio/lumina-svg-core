@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -82,6 +83,7 @@ struct PhysicalDomain {
     double stroke_quantization_budget_mm{0};
     TopologyTrace* topology_trace{nullptr};
     ComplexityBudget* complexity_budget{nullptr};
+    const std::set<const lunasvg::PaintCommand*>* cancelled_fills{nullptr};
 };
 
 struct GridBounds {
@@ -1583,6 +1585,22 @@ SourceBounds exactFillBounds(
     return bounds;
 }
 
+bool isClosedStrokeContour(const lunasvg::PaintCommand& command,
+                           const SourceBounds& centerlineBounds)
+{
+    using Verb = lunasvg::PaintPathVerb;
+    const auto& verbs = command.path_verbs;
+    return command.stroke.dash_array.empty()
+        && (centerlineBounds.max_x > centerlineBounds.min_x
+            || centerlineBounds.max_y > centerlineBounds.min_y)
+        && verbs.size() >= 3
+        && verbs.front() == Verb::MoveTo
+        && verbs.back() == Verb::Close
+        && std::all_of(verbs.begin() + 1, verbs.end() - 1, [](Verb verb) {
+            return verb == Verb::LineTo || verb == Verb::CubicTo;
+        });
+}
+
 SourceBounds exactPaintBounds(const lunasvg::PaintCommand& command,
                               ComplexityBudget& complexityBudget)
 {
@@ -1605,8 +1623,10 @@ SourceBounds exactPaintBounds(const lunasvg::PaintCommand& command,
         if(hasDrawSegment && bounds.finiteExtent()
                 && geometryCommand.stroke.line_join
                     == lunasvg::PaintLineJoin::Round
-                && geometryCommand.stroke.line_cap
-                    == lunasvg::PaintLineCap::Round) {
+                && (geometryCommand.stroke.line_cap == lunasvg::PaintLineCap::Round
+                    || isClosedStrokeContour(geometryCommand, bounds))) {
+            // A solid closed contour uses round joins with no end caps. Its
+            // stroke has the same axis support as the round-capped case.
             const double radius = std::abs(
                 static_cast<double>(geometryCommand.stroke.width)) * 0.5;
             const auto& matrix = geometryCommand.transform;
@@ -1680,20 +1700,113 @@ struct ClipBoundsPlan {
     SourceBounds coordinate_bounds;
     SourceBounds clipped_paint_bounds;
     std::vector<SourceBounds> paint_bounds;
+    std::set<const lunasvg::PaintCommand*> cancelled_fills;
+    bool cancelled_candidate{false};
     double minimum_paint_extent{std::numeric_limits<double>::infinity()};
 };
+
+bool fillBoundaryCancels(const lunasvg::PaintCommand& command)
+{
+    if(command.source_subpath_area_potential.size() < 2
+            || std::find(command.source_subpath_area_potential.begin(),
+                         command.source_subpath_area_potential.end(), 0)
+                != command.source_subpath_area_potential.end())
+        return false;
+
+    // Zero edge multiplicities give zero crossing parity (even-odd) or zero
+    // winding (nonzero) everywhere off the boundary. Compare the recorded
+    // control points exactly to preserve the region between distinct curves.
+    const bool evenOdd = command.fill_rule == lunasvg::PaintFillRule::EvenOdd;
+    using Edge = std::pair<bool, std::array<double, 8>>;
+    std::map<Edge, std::ptrdiff_t> edgeMultiplicities;
+    const auto addEdge = [&](const PointD& start, const PointD& end,
+                             const PointD& control1, const PointD& control2,
+                             bool cubic) {
+        const std::array<double, 8> forward{{
+            start.x, start.y, control1.x, control1.y,
+            control2.x, control2.y, end.x, end.y,
+        }};
+        const std::array<double, 8> reverse{{
+            end.x, end.y, control2.x, control2.y,
+            control1.x, control1.y, start.x, start.y,
+        }};
+        if(forward == reverse)
+            return; // A point or a curve that exactly retraces itself.
+        const bool reversed = reverse < forward;
+        const auto position = edgeMultiplicities.try_emplace(
+            Edge{cubic, reversed ? reverse : forward}, 0).first;
+        auto& multiplicity = position->second;
+        if(evenOdd)
+            multiplicity ^= 1;
+        else
+            multiplicity += reversed ? -1 : 1;
+        if(multiplicity == 0)
+            edgeMultiplicities.erase(position);
+    };
+
+    using Verb = lunasvg::PaintPathVerb;
+    PointD current;
+    PointD start;
+    bool hasSubpath = false;
+    size_t pointIndex = 0;
+    const auto nextPoint = [&]() {
+        const auto& point = command.path_points.at(pointIndex++);
+        return PointD{point.x, point.y};
+    };
+    const auto closeSubpath = [&]() {
+        if(hasSubpath)
+            addEdge(current, start, {}, {}, false);
+        current = start;
+    };
+    for(const auto verb : command.path_verbs) {
+        switch(verb) {
+        case Verb::MoveTo:
+            closeSubpath();
+            current = start = nextPoint();
+            hasSubpath = true;
+            break;
+        case Verb::LineTo: {
+            const auto end = nextPoint();
+            addEdge(current, end, {}, {}, false);
+            current = end;
+            break;
+        }
+        case Verb::CubicTo: {
+            const auto first = nextPoint();
+            const auto second = nextPoint();
+            const auto end = nextPoint();
+            addEdge(current, end, first, second, true);
+            current = end;
+            break;
+        }
+        case Verb::Close:
+            closeSubpath();
+            break;
+        }
+    }
+    closeSubpath(); // SVG fill also closes open subpaths.
+    return hasSubpath && edgeMultiplicities.empty();
+}
 
 ClipBoundsPlan buildClipBoundsPlan(
     const std::vector<lunasvg::PaintCommand>& commands,
     ComplexityBudget& complexityBudget)
 {
     ClipBoundsPlan plan;
-    std::vector<SourceBounds> activeClips;
+    struct ClipEnvelope {
+        SourceBounds bounds;
+        bool cancelled;
+    };
+    std::vector<ClipEnvelope> activeClips;
     for(const auto& command : commands) {
         if(command.kind == lunasvg::PaintCommandKind::ClipBegin) {
             auto bounds = exactFillBounds(command);
-            plan.coordinate_bounds.include(bounds);
-            activeClips.push_back(bounds);
+            const bool cancelled = bounds.valid() && fillBoundaryCancels(command);
+            if(cancelled)
+                plan.cancelled_fills.insert(&command);
+            else
+                plan.coordinate_bounds.include(bounds);
+            activeClips.push_back({bounds, cancelled});
             continue;
         }
         if(command.kind == lunasvg::PaintCommandKind::ClipEnd) {
@@ -1708,9 +1821,20 @@ ClipBoundsPlan buildClipBoundsPlan(
         auto bounds = command.kind == lunasvg::PaintCommandKind::Fill
             ? exactFillBounds(command)
             : exactPaintBounds(command, complexityBudget);
-        plan.coordinate_bounds.include(bounds);
-        for(const auto& clip : activeClips)
-            bounds = bounds.intersected(clip);
+        bool cancelled = command.kind == lunasvg::PaintCommandKind::Fill
+            && bounds.valid() && fillBoundaryCancels(command);
+        if(cancelled)
+            plan.cancelled_fills.insert(&command);
+        else
+            plan.coordinate_bounds.include(bounds);
+        for(const auto& clip : activeClips) {
+            bounds = bounds.intersected(clip.bounds);
+            cancelled |= clip.cancelled;
+        }
+        if(cancelled && bounds.valid()) {
+            plan.cancelled_candidate = true;
+            bounds = {};
+        }
         plan.paint_bounds.push_back(bounds);
         if(!bounds.valid())
             continue;
@@ -1787,6 +1911,7 @@ void flattenCubic(const PointD& start, const PointD& control1,
         return;
     }
 
+    complexityBudget.subdivideCurve();
     const PointD p01{(start.x + control1.x) * 0.5,
                      (start.y + control1.y) * 0.5};
     const PointD p12{(control1.x + control2.x) * 0.5,
@@ -1824,6 +1949,7 @@ void flattenCubicWithMinimumDepth(
         return;
     }
 
+    complexityBudget.subdivideCurve();
     const PointD p01{(start.x + control1.x) * 0.5,
                      (start.y + control1.y) * 0.5};
     const PointD p12{(control1.x + control2.x) * 0.5,
@@ -2099,6 +2225,9 @@ double sourceAreaUpperBound(
                 : size_t{1});
     }
     std::vector<PointD> boundary;
+    complexityBudget.curveSubdivisions().consume(
+        maximumBoundaryPoints - 1 - segments.size());
+    complexityBudget.consumeGeneratedPoints(maximumBoundaryPoints);
     boundary.reserve(maximumBoundaryPoints);
     boundary.push_back(transformPoint(transform, segments.front().start));
     long double bulgeArea = 0.0L;
@@ -2206,6 +2335,7 @@ bool refineCollapsedCurveBoundary(
             incomingApproximationErrors.push_back(0.0);
             continue;
         }
+        domain.complexity_budget->beginCurve();
         flattenCubicWithMinimumDepth(
             segment.start, segment.control1, segment.control2, segment.end,
             localTolerance, singularValue, 0,
@@ -2502,6 +2632,7 @@ Paths64 flattenFill(const lunasvg::PaintCommand& command,
             sourceSegments.push_back({
                 current, control1, control2, end, true,
             });
+            complexityBudget.beginCurve();
             flattenCubic(current, control1, control2, end,
                          localTolerance, singularValue, 0, subpath,
                          incomingApproximationErrors, complexityBudget);
@@ -2555,6 +2686,14 @@ double boundaryErrorSince(const PhysicalDomain& domain, size_t traceStart)
 PrecisionPaths normalizeFill(const lunasvg::PaintCommand& command,
                              const PhysicalDomain& domain)
 {
+    if(domain.cancelled_fills != nullptr
+            && domain.cancelled_fills->count(&command) != 0) {
+        PrecisionPaths cancelled;
+        cancelled.fragment_issues.push_back({
+            UnprintableReason::FillRuleCancelled, -1,
+        });
+        return cancelled;
+    }
     const size_t traceStart = domain.topology_trace == nullptr
         ? 0 : domain.topology_trace->boundaries.size();
     std::vector<FragmentIssue> fragmentIssues;
@@ -2682,36 +2821,40 @@ PrecisionPaths normalizeStroke(const lunasvg::PaintCommand& command,
     };
 }
 
+void intersectPaintWithClip(
+    PrecisionPaths& geometry, const PrecisionPaths& clip,
+    const PhysicalDomain& domain)
+{
+    preflightNormalizedBoolean(
+        *domain.complexity_budget, geometry.paths, clip.paths);
+    geometry.boundary_error_source = std::max(
+        geometry.boundary_error_source, clip.boundary_error_source);
+    geometry.input_precision_error_x_source = std::max(
+        geometry.input_precision_error_x_source,
+        clip.input_precision_error_x_source);
+    geometry.input_precision_error_y_source = std::max(
+        geometry.input_precision_error_y_source,
+        clip.input_precision_error_y_source);
+    geometry.paths = executeClipperBoolean(
+        ClipType::Intersection, FillRule::NonZero,
+        geometry.paths, &clip.paths, *domain.complexity_budget);
+    consumeClipperOutput(*domain.complexity_budget, geometry.paths);
+    if(geometry.paths.empty()) {
+        geometry.fragment_issues.push_back({
+            UnprintableReason::ClippedOut, -1,
+        });
+    }
+}
+
 PrecisionPaths applyActiveClips(
     PrecisionPaths geometry,
     const std::vector<PrecisionPaths>& activeClips,
     const PhysicalDomain& domain)
 {
     for(const auto& clip : activeClips) {
-        const bool hadArea = !geometry.paths.empty();
-        preflightNormalizedBoolean(
-            *domain.complexity_budget, geometry.paths, clip.paths);
-        geometry.boundary_error_source = std::max(
-            geometry.boundary_error_source,
-            clip.boundary_error_source);
-        geometry.input_precision_error_x_source = std::max(
-            geometry.input_precision_error_x_source,
-            clip.input_precision_error_x_source);
-        geometry.input_precision_error_y_source = std::max(
-            geometry.input_precision_error_y_source,
-            clip.input_precision_error_y_source);
-        geometry.paths = executeClipperBoolean(
-            ClipType::Intersection, FillRule::NonZero,
-            geometry.paths, &clip.paths, *domain.complexity_budget);
-        consumeClipperOutput(
-            *domain.complexity_budget, geometry.paths);
-        if(hadArea && geometry.paths.empty()) {
-            geometry.fragment_issues.push_back({
-                UnprintableReason::ClippedOut,
-                -1,
-            });
+        if(geometry.paths.empty())
             break;
-        }
+        intersectPaintWithClip(geometry, clip, domain);
     }
     return geometry;
 }
@@ -2861,10 +3004,12 @@ std::optional<size_t> configuredReplayTestFailureAfter()
 }
 
 struct PreparedCommandNormalization {
+    explicit PreparedCommandNormalization(CurveSubdivisionBudget& subdivisions)
+        : complexity_budget(subdivisions) {}
+
     PrecisionPaths geometry;
     TopologyTrace topology_trace;
     ComplexityBudget complexity_budget;
-    std::exception_ptr failure;
     bool ready{false};
 };
 
@@ -2878,6 +3023,8 @@ void discardPreparedNormalizations(PreparedNormalizationBatch& batch)
     std::vector<PreparedCommandNormalization>().swap(batch.commands);
     batch.worker_count = 1;
 }
+
+class ParallelReplayRetry : public std::exception {};
 
 PreparedNormalizationBatch prepareCommandNormalizations(
     const std::vector<lunasvg::PaintCommand>& commands,
@@ -2907,7 +3054,8 @@ PreparedNormalizationBatch prepareCommandNormalizations(
             if(commandNeedsNormalization(commands[index]))
                 taskIndices.push_back(index);
         }
-        batch.commands.resize(commands.size());
+        batch.commands.resize(commands.size(), PreparedCommandNormalization(
+            domain.complexity_budget->curveSubdivisions()));
     } catch(const std::bad_alloc&) {
         discardPreparedNormalizations(batch);
         return batch;
@@ -2935,8 +3083,8 @@ PreparedNormalizationBatch prepareCommandNormalizations(
                     ? normalizeStroke(command, taskDomain)
                     : normalizeFill(command, taskDomain);
             } catch(...) {
-                prepared.failure = std::current_exception();
                 taskFailed.store(true, std::memory_order_release);
+                return;
             }
             prepared.ready = true;
         }
@@ -2971,11 +3119,9 @@ PreparedNormalizationBatch prepareCommandNormalizations(
     for(auto& worker : workers)
         worker.join();
     if(taskFailed.load(std::memory_order_acquire))
-        discardPreparedNormalizations(batch);
+        throw ParallelReplayRetry();
     return batch;
 }
-
-class ParallelReplayRetry : public std::exception {};
 
 PrecisionPaths consumePreparedNormalization(
     PreparedCommandNormalization* prepared,
@@ -2989,8 +3135,6 @@ PrecisionPaths consumePreparedNormalization(
     }
     if(!prepared->ready)
         throw std::logic_error("missing_prepared_normalization");
-    if(prepared->failure != nullptr)
-        std::rethrow_exception(prepared->failure);
     domain.complexity_budget->mergeFrom(prepared->complexity_budget);
     if(domain.topology_trace != nullptr) {
         auto& destination = domain.topology_trace->boundaries;
@@ -3153,12 +3297,15 @@ PaintReplay replayPaintCommands(
     if(domain.complexity_budget == nullptr)
         throw std::logic_error("missing_complexity_budget");
     const ComplexityBudget budgetBeforeReplay = *domain.complexity_budget;
+    auto& subdivisions = domain.complexity_budget->curveSubdivisions();
+    const size_t subdivisionsBeforeReplay = subdivisions.remaining();
     const size_t topologySizeBeforeReplay = domain.topology_trace == nullptr
         ? 0 : domain.topology_trace->boundaries.size();
     try {
         return replayPaintCommandsOnce(commands, domain, true);
     } catch(const ParallelReplayRetry&) {
         *domain.complexity_budget = budgetBeforeReplay;
+        subdivisions.restore(subdivisionsBeforeReplay);
         if(domain.topology_trace != nullptr) {
             domain.topology_trace->boundaries.resize(
                 topologySizeBeforeReplay);
@@ -3174,25 +3321,78 @@ bool hasNonEmptyPaint(const std::vector<PaintGeometry>& paints)
         [](const PaintGeometry& paint) { return !paint.paths.empty(); });
 }
 
-SourceBounds sourceBoundsForPaints(
-    const std::vector<PaintGeometry>& paints,
-    const PhysicalDomain& domain)
+struct ClipBoundsProbe {
+    GridBounds bounds;
+    bool missing_candidate{false};
+    std::string reason_code;
+};
+
+ClipBoundsProbe probeClipBounds(
+    const std::vector<lunasvg::PaintCommand>& commands,
+    const ClipBoundsPlan& plan, const PhysicalDomain& domain)
 {
-    SourceBounds bounds;
-    const double gridToSource = domain.grid_step_mm / domain.source_to_mm;
-    for(const auto& paint : paints) {
-        if(!paint.bounds.valid)
+    // Release each paint as soon as its bounds have been measured. Reuse
+    // normalized clips only within their active scope.
+    struct ActiveClip {
+        const lunasvg::PaintCommand* command;
+        std::optional<PrecisionPaths> geometry;
+    };
+    std::vector<ActiveClip> activeClips;
+    ClipBoundsProbe probe;
+    size_t paintIndex = 0;
+    for(const auto& command : commands) {
+        switch(command.kind) {
+        case lunasvg::PaintCommandKind::ClipBegin:
+            activeClips.push_back({&command, std::nullopt});
             continue;
-        bounds.include(PointD{
-            domain.bbox_x + paint.bounds.min_x * gridToSource,
-            domain.bbox_y + paint.bounds.min_y * gridToSource,
-        });
-        bounds.include(PointD{
-            domain.bbox_x + paint.bounds.max_x * gridToSource,
-            domain.bbox_y + paint.bounds.max_y * gridToSource,
-        });
+        case lunasvg::PaintCommandKind::ClipEnd:
+            if(activeClips.empty()) {
+                probe.reason_code = "invalid_clip_stack";
+                return probe;
+            }
+            activeClips.pop_back();
+            continue;
+        case lunasvg::PaintCommandKind::Stroke:
+        case lunasvg::PaintCommandKind::Fill:
+            break;
+        default:
+            continue;
+        }
+        // Invalid envelopes here represent algebraic cancellation or
+        // disjoint source/clip bounds, independent of this probe's grid.
+        if(!plan.paint_bounds.at(paintIndex++).valid())
+            continue;
+        auto geometry = command.kind == lunasvg::PaintCommandKind::Stroke
+            ? normalizeStroke(command, domain) : normalizeFill(command, domain);
+        for(auto& clip : activeClips) {
+            if(geometry.paths.empty())
+                break;
+            if(!clip.geometry.has_value())
+                clip.geometry = normalizeFill(*clip.command, domain);
+            intersectPaintWithClip(geometry, *clip.geometry, domain);
+        }
+        if(geometry.paths.empty())
+            probe.missing_candidate = true;
+        else
+            probe.bounds.include(pathsBounds(geometry.paths));
     }
-    return bounds;
+    if(!activeClips.empty())
+        probe.reason_code = "invalid_clip_stack";
+    return probe;
+}
+
+SourceBounds sourceBoundsFromGrid(const GridBounds& bounds,
+                                  const PhysicalDomain& domain)
+{
+    if(!bounds.valid)
+        return {};
+    const double gridToSource = domain.grid_step_mm / domain.source_to_mm;
+    return {
+        domain.bbox_x + bounds.min_x * gridToSource,
+        domain.bbox_y + bounds.min_y * gridToSource,
+        domain.bbox_x + bounds.max_x * gridToSource,
+        domain.bbox_y + bounds.max_y * gridToSource,
+    };
 }
 
 void includeViewport(SourceBounds& bounds, const lunasvg::Box& viewport)
@@ -4453,9 +4653,21 @@ CompositedPaths compositePaints(const std::vector<PaintGeometry>& paints,
     return composited;
 }
 
+bool sameViewportExtent(double viewportExtent, double unionExtent)
+{
+    if(!isPositiveFinite(viewportExtent) || !isPositiveFinite(unionExtent))
+        return false;
+    // Measure roundoff in the viewport's own units. A coordinate or
+    // physical tolerance could absorb genuine overflow on a small canvas.
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    return unionExtent <= std::nextafter(
+        std::nextafter(viewportExtent, infinity), infinity);
+}
+
 std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
                                           double targetWidthMm,
-                                          double toleranceMm)
+                                          double toleranceMm,
+                                          bool hasClipCommands)
 {
     auto result = std::make_shared<NativeResult>();
     const auto buildStarted = std::chrono::steady_clock::now();
@@ -4476,13 +4688,26 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
                 || command.kind == lunasvg::PaintCommandKind::Stroke;
         }));
     requireFiniteRecording(recording.commands, recording.viewport);
-    ComplexityBudget complexityBudget;
+    size_t cubicCount = 0;
+    for(const auto& command : recording.commands) {
+        const auto commandCubics = std::count(
+            command.path_verbs.begin(), command.path_verbs.end(),
+            lunasvg::PaintPathVerb::CubicTo);
+        cubicCount = checkedSizeSum(cubicCount, static_cast<size_t>(commandCubics));
+    }
+    // Bound amplification, including when a single large curve is mixed
+    // into a complex document. Size the shared allowance by recorded curve
+    // work so ordinary large inputs can afford all physical passes.
+    constexpr size_t BASE_PHYSICAL_SUBDIVISIONS = 262'144;
+    constexpr size_t PHYSICAL_SUBDIVISIONS_PER_INPUT_CUBIC = 128;
+    constexpr size_t MAX_SUBDIVISIONS_PER_CUBIC = 65'536;
+    const size_t physicalSubdivisionLimit = checkedSizeSum(
+        BASE_PHYSICAL_SUBDIVISIONS, checkedSizeProduct(
+            cubicCount, PHYSICAL_SUBDIVISIONS_PER_INPUT_CUBIC));
+    CurveSubdivisionBudget subdivisions(
+        physicalSubdivisionLimit, MAX_SUBDIVISIONS_PER_CUBIC);
+    ComplexityBudget complexityBudget(subdivisions);
     result->max_flattening_error_mm = toleranceMm * 0.4;
-    const bool hasClipCommands = std::any_of(
-        recording.commands.begin(), recording.commands.end(),
-        [](const lunasvg::PaintCommand& command) {
-            return command.kind == lunasvg::PaintCommandKind::ClipBegin;
-        });
     const double maximumInputErrorSource =
         maximumInputPrecisionErrorSource(
             recording.commands, recording.viewport,
@@ -4524,6 +4749,10 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
     } else {
         boundsPlan.coordinate_bounds = sourceBounds;
     }
+    SourceBounds viewportBounds;
+    includeViewport(viewportBounds, recording.viewport);
+    if(boundsPlan.cancelled_candidate && !boundsPlan.coordinate_bounds.valid())
+        boundsPlan.coordinate_bounds = viewportBounds;
     if(hasClipCommands && !boundsPlan.coordinate_bounds.valid()) {
         result->status = "unsupported";
         result->reason_code = "unsupported_clipped_geometry";
@@ -4531,20 +4760,25 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
     }
     const bool needsClipBoundsPass = hasClipCommands
         && boundsPlan.clipped_paint_bounds.valid();
-    SourceBounds viewportBounds;
-    includeViewport(viewportBounds, recording.viewport);
     auto viewportAndPaintBounds = viewportBounds;
     viewportAndPaintBounds.include(boundsPlan.clipped_paint_bounds);
+    const double viewportWidth = viewportBounds.valid()
+        ? viewportBounds.max_x - viewportBounds.min_x : 0.0;
     const bool viewportDeterminesDimensions = viewportBounds.valid()
-        && viewportAndPaintBounds.max_x - viewportAndPaintBounds.min_x
-            == viewportBounds.max_x - viewportBounds.min_x
-        && viewportAndPaintBounds.max_y - viewportAndPaintBounds.min_y
-            == viewportBounds.max_y - viewportBounds.min_y;
-    if(needsClipBoundsPass && viewportDeterminesDimensions) {
-        // The budgeted bounds result is between the viewport and this union.
-        // Equal computed extents fix its final dimensions without replaying
-        // curves on the much finer sizing grid. Keep the union's origin too:
-        // a transform can leave a sub-ULP overhang without changing the size.
+        && sameViewportExtent(viewportWidth,
+            viewportAndPaintBounds.max_x - viewportAndPaintBounds.min_x)
+        && sameViewportExtent(viewportBounds.max_y - viewportBounds.min_y,
+            viewportAndPaintBounds.max_y - viewportAndPaintBounds.min_y);
+    if(boundsPlan.cancelled_candidate && !needsClipBoundsPass) {
+        if(!viewportBounds.valid()) {
+            result->status = "unsupported";
+            result->reason_code = "unsupported_clipped_geometry";
+            return result;
+        }
+        sourceBounds = viewportBounds;
+    } else if(needsClipBoundsPass && viewportDeterminesDimensions) {
+        // The viewport and this union bracket the final dimensions. Keep
+        // the union's origin and extents, including transform roundoff.
         // Final replay still applies every clip and records fragment census.
         sourceBounds = viewportAndPaintBounds;
     } else if(needsClipBoundsPass) {
@@ -4563,71 +4797,82 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
             std::abs(boundsPlan.coordinate_bounds.max_x),
             std::abs(boundsPlan.coordinate_bounds.max_y),
         });
-        const double sizingGridStep = std::max(
+        const double minimumSizingGridStep = std::max(
             coordinateSpan / 1.0e13,
             coordinateMagnitude
                 * std::numeric_limits<double>::epsilon() * 16.0);
-        if(!isPositiveFinite(sizingGridStep)
+        if(!isPositiveFinite(minimumSizingGridStep)
                 || !std::isfinite(boundsPlan.minimum_paint_extent)
-                || sizingGridStep * 4096.0
+                || minimumSizingGridStep * 4096.0
                     > boundsPlan.minimum_paint_extent) {
             result->status = "unsupported";
             result->reason_code = "unsupported_clip_dynamic_range";
             return result;
         }
-        // The sizing pass only derives a conservative scale upper bound for
-        // the budgeted bounds pass. It never contributes coordinates or a
-        // bbox to the returned result.
-        const PhysicalDomain sizingDomain{
-            boundsPlan.coordinate_bounds.min_x,
-            boundsPlan.coordinate_bounds.min_y,
-            1.0,
-            sizingGridStep,
-            sizingGridStep,
-            sizingGridStep / std::sqrt(2.0),
-            nullptr,
-            &complexityBudget,
-        };
-        auto sizingReplay = replayPaintCommands(
-            recording.commands, sizingDomain);
-        if(!sizingReplay.reason_code.empty()) {
-            result->reason_code = sizingReplay.reason_code;
-            return result;
-        }
-        if(sizingReplay.paints.size() != boundsPlan.paint_bounds.size()) {
-            result->reason_code = "native_geometry_error";
-            return result;
-        }
-        if(!hasNonEmptyPaint(sizingReplay.paints)) {
-            result->status = "unsupported";
-            result->reason_code = "unsupported_clipped_geometry";
-            return result;
-        }
-        const auto sizingBounds = sourceBoundsForPaints(
-            sizingReplay.paints, sizingDomain);
-        const double sizingBoundaryError = sizingGridStep
-            * (2.0 + std::sqrt(2.0));
-        const double sizingWidthLowerBound =
-            sizingBounds.max_x - sizingBounds.min_x
-            - 2.0 * sizingBoundaryError;
-        if(!isPositiveFinite(sizingWidthLowerBound)) {
-            result->status = "unsupported";
-            result->reason_code = "unsupported_clip_dynamic_range";
-            return result;
-        }
-        const double boundsScaleUpperBound =
-            targetWidthMm / sizingWidthLowerBound;
         const double boundsFlatteningBudgetMm = toleranceMm * 0.05;
         const double boundsGridQuantizationBudgetMm = toleranceMm * 0.03;
         const double boundsStrokeQuantizationBudgetMm = toleranceMm * 0.02;
         const double boundsGridStepMm =
             boundsGridQuantizationBudgetMm * std::sqrt(2.0);
-        if(!isPositiveFinite(boundsScaleUpperBound)
-                || coordinateSpan * boundsScaleUpperBound / boundsGridStepMm
-                    > 1.0e15) {
-            result->status = "unsupported";
-            result->reason_code = "unsupported_clip_dynamic_range";
-            return result;
+        double boundsScaleUpperBound = 0.0;
+        // Sizing supplies a lower width bound for the physical bounds pass.
+        // Bound each exploratory replay's subdivision work independently of
+        // the authoritative physical tolerance, even when no paint survives.
+        constexpr size_t MAX_SIZING_SUBDIVISIONS = 1'048'576;
+        for(double sizingGridStep = std::max(
+                coordinateSpan * 1.0e-4, minimumSizingGridStep);;
+                sizingGridStep = std::max(
+                    sizingGridStep * 0.1, minimumSizingGridStep)) {
+            const bool atFinestGrid = sizingGridStep == minimumSizingGridStep;
+            CurveSubdivisionBudget sizingSubdivisions(
+                std::min(MAX_SIZING_SUBDIVISIONS, physicalSubdivisionLimit),
+                MAX_SUBDIVISIONS_PER_CUBIC);
+            ComplexityBudget sizingBudget(sizingSubdivisions);
+            const PhysicalDomain sizingDomain{
+                boundsPlan.coordinate_bounds.min_x,
+                boundsPlan.coordinate_bounds.min_y,
+                1.0,
+                sizingGridStep,
+                sizingGridStep,
+                sizingGridStep / std::sqrt(2.0),
+                nullptr,
+                &sizingBudget,
+            };
+            const auto sizingProbe = probeClipBounds(
+                recording.commands, boundsPlan, sizingDomain);
+            if(!sizingProbe.reason_code.empty()) {
+                result->reason_code = sizingProbe.reason_code;
+                return result;
+            }
+            const auto& sizingBounds = sizingProbe.bounds;
+            // Measure the span in grid coordinates to retain narrow widths
+            // at large origins. The viewport also bounds the final width
+            // from below when the current grid resolves no paint.
+            const double rawWidth = sizingBounds.valid
+                ? (sizingBounds.max_x - sizingBounds.min_x) * sizingGridStep
+                : 0.0;
+            const double sizingBoundaryError = sizingGridStep
+                * (2.0 + std::sqrt(2.0));
+            const double widthLowerBound = std::max(
+                viewportWidth, rawWidth - 2.0 * sizingBoundaryError);
+            if(isPositiveFinite(widthLowerBound)
+                    && (atFinestGrid || widthLowerBound
+                        >= 0.95 * std::max(rawWidth, viewportWidth))) {
+                const double scale = targetWidthMm / widthLowerBound;
+                if(isPositiveFinite(scale)
+                        && coordinateSpan * scale / boundsGridStepMm
+                            <= 1.0e15) {
+                    boundsScaleUpperBound = scale;
+                    break;
+                }
+            }
+            if(atFinestGrid) {
+                result->status = "unsupported";
+                result->reason_code = sizingBounds.valid
+                    ? "unsupported_clip_dynamic_range"
+                    : "unsupported_clipped_geometry";
+                return result;
+            }
         }
         const PhysicalDomain boundsDomain{
             boundsPlan.coordinate_bounds.min_x,
@@ -4639,31 +4884,19 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
             nullptr,
             &complexityBudget,
         };
-        auto boundsReplay = replayPaintCommands(
-            recording.commands, boundsDomain);
-        if(!boundsReplay.reason_code.empty()) {
-            result->reason_code = boundsReplay.reason_code;
+        const auto boundsProbe = probeClipBounds(
+            recording.commands, boundsPlan, boundsDomain);
+        if(!boundsProbe.reason_code.empty()) {
+            result->reason_code = boundsProbe.reason_code;
             return result;
         }
-        if(boundsReplay.paints.size() != boundsPlan.paint_bounds.size()) {
-            result->reason_code = "native_geometry_error";
-            return result;
-        }
-        for(size_t index = 0; index < boundsReplay.paints.size(); ++index) {
-            if(boundsPlan.paint_bounds[index].valid()
-                    && boundsReplay.paints[index].paths.empty()) {
-                result->status = "unsupported";
-                result->reason_code = "unsupported_clipped_geometry";
-                return result;
-            }
-        }
-        if(!hasNonEmptyPaint(boundsReplay.paints)) {
+        if(boundsProbe.missing_candidate || !boundsProbe.bounds.valid) {
             result->status = "unsupported";
             result->reason_code = "unsupported_clipped_geometry";
             return result;
         }
-        auto compensatedBounds = sourceBoundsForPaints(
-            boundsReplay.paints, boundsDomain);
+        auto compensatedBounds = sourceBoundsFromGrid(
+            boundsProbe.bounds, boundsDomain);
         const double boundsBoundaryBudgetMm = boundsFlatteningBudgetMm
             + boundsGridQuantizationBudgetMm
             + (hasStrokeCommands ? boundsStrokeQuantizationBudgetMm : 0.0);
@@ -4754,6 +4987,7 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
         strokeQuantizationBudgetMm,
         &topologyTrace,
         &complexityBudget,
+        boundsPlan.cancelled_fills.empty() ? nullptr : &boundsPlan.cancelled_fills,
     };
 
     const auto replayStarted = std::chrono::steady_clock::now();
@@ -4782,6 +5016,9 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
     auto programNodes = std::move(replay.program_nodes);
     const bool alphaCompositingRequired = requiresAlphaCompositing(
         recording.commands);
+    // Replay has consumed the source curves. Release them before retaining
+    // both raw and composited polygon buffers.
+    recording.commands.clear();
     const double maximumRecordedBoundaryErrorSource =
         maximumRelevantBoundaryErrorSource(
             topologyTrace, sourceBounds, recording.viewport);
@@ -4860,13 +5097,14 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
         for(size_t index = 0; index < paints.size(); ++index) {
             if(opaqueComposite.visible[index].empty())
                 continue;
-            auto visible = paints[index];
+            auto visible = std::move(paints[index]);
             visible.paths = std::move(opaqueComposite.visible[index]);
             visible.bounds = pathsBounds(visible.paths);
             visiblePaints.emplace_back(std::move(visible));
         }
         silhouettePaths = std::move(opaqueComposite.silhouette);
     }
+    paints.clear();
     const auto exportStarted = std::chrono::steady_clock::now();
     result->composite_seconds = std::chrono::duration<double>(
         exportStarted - compositeStarted).count();
@@ -4921,6 +5159,7 @@ std::shared_ptr<NativeResult> analyzeWith(Loader&& loader,
 {
     uint64_t inputPaintCount = 0;
     double completedRecorderSeconds = 0.0;
+    bool hasClipCommands = false;
     auto countPaintCommands = [](const RecorderResult& recording) {
         return static_cast<uint64_t>(std::count_if(
             recording.commands.begin(), recording.commands.end(),
@@ -4972,8 +5211,13 @@ std::shared_ptr<NativeResult> analyzeWith(Loader&& loader,
                 recording.commands.end());
             inputPaintCount = countPaintCommands(recording);
         }
+        hasClipCommands = std::any_of(
+            recording.commands.begin(), recording.commands.end(),
+            [](const lunasvg::PaintCommand& command) {
+                return command.kind == lunasvg::PaintCommandKind::ClipBegin;
+            });
         auto result = buildResult(
-            std::move(recording), targetWidthMm, toleranceMm);
+            std::move(recording), targetWidthMm, toleranceMm, hasClipCommands);
         const auto kernelFinished = std::chrono::steady_clock::now();
         result->recorder_seconds = std::chrono::duration<double>(
             recorderFinished - recorderStarted).count();
@@ -4991,6 +5235,14 @@ std::shared_ptr<NativeResult> analyzeWith(Loader&& loader,
         auto result = std::make_shared<NativeResult>();
         result->status = "unsupported";
         result->reason_code = "unsupported_input_precision";
+        result->input_paint_count = inputPaintCount;
+        result->recorder_seconds = completedRecorderSeconds;
+        return result;
+    } catch(const CurveSubdivisionLimitError&) {
+        auto result = std::make_shared<NativeResult>();
+        result->status = "unsupported";
+        result->reason_code = hasClipCommands
+            ? "unsupported_clip_dynamic_range" : "unsupported_complexity";
         result->input_paint_count = inputPaintCount;
         result->recorder_seconds = completedRecorderSeconds;
         return result;

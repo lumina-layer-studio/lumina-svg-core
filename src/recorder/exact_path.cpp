@@ -2,6 +2,7 @@
 // Parsing compatibility portions derive from LunaSVG (MIT); see
 // THIRD_PARTY_NOTICES.md and THIRD_PARTY_LICENSES/LunaSVG.txt.
 #include "lumina_svg_core/recorder/exact_path.h"
+#include "lumina_svg_core/recorder/transform.h"
 #include "text.h"
 
 #include <algorithm>
@@ -36,8 +37,6 @@ static bool appendExactArc(std::vector<PaintPathVerb>& verbs,
         3.141592653589793238462643383279502884;
     double radiusX = std::abs(values[0]);
     double radiusY = std::abs(values[1]);
-    const double reducedAngleDegrees = std::fmod(values[2], 360.0);
-    const double angle = reducedAngleDegrees * PI / 180.0;
     const bool largeArc = values[3] == 1.0;
     const bool sweep = values[4] == 1.0;
     if((values[3] != 0.0 && values[3] != 1.0)
@@ -52,8 +51,9 @@ static bool appendExactArc(std::vector<PaintPathVerb>& verbs,
         return true;
     }
 
-    const double cosine = std::cos(angle);
-    const double sine = std::sin(angle);
+    const auto rotation = rotationCoefficients(values[2]);
+    const double cosine = rotation.cosine;
+    const double sine = rotation.sine;
     double deltaX = (startX - endX) * 0.5;
     double deltaY = (startY - endY) * 0.5;
     const double rotatedX = cosine * deltaX + sine * deltaY;

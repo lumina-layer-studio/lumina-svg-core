@@ -2,6 +2,7 @@
 // Parsing compatibility portions derive from LunaSVG (MIT); see
 // THIRD_PARTY_NOTICES.md and THIRD_PARTY_LICENSES/LunaSVG.txt.
 #include "lumina_svg_core/recorder/path_precision.h"
+#include "lumina_svg_core/recorder/transform.h"
 #include "text.h"
 
 #include <algorithm>
@@ -269,7 +270,6 @@ static size_t expandedArcSegmentCount(float currentX, float currentY,
     constexpr double PI = 3.141592653589793238462643383279502884;
     double radiusX = std::abs(static_cast<double>(values[0].actual));
     double radiusY = std::abs(static_cast<double>(values[1].actual));
-    const double angle = static_cast<double>(values[2].actual) * PI / 180.0;
     const double endX = static_cast<double>(values[5].actual)
         + (relative ? currentX : 0.f);
     const double endY = static_cast<double>(values[6].actual)
@@ -278,8 +278,7 @@ static size_t expandedArcSegmentCount(float currentX, float currentY,
             || (endX == currentX && endY == currentY))
         return 1;
 
-    const double cosine = std::cos(angle);
-    const double sine = std::sin(angle);
+    const auto [cosine, sine] = rotationCoefficients(values[2].actual);
     const double deltaX = (static_cast<double>(currentX) - endX) * 0.5;
     const double deltaY = (static_cast<double>(currentY) - endY) * 0.5;
     const double transformedX = cosine * deltaX + sine * deltaY;
