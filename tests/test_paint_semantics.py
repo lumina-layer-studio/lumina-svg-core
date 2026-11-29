@@ -1952,6 +1952,22 @@ def test_coincident_positive_winding_fills_survive_nonzero_clipping() -> None:
     assert result.unprintable_fragments.reason_codes == ()
 
 
+@pytest.mark.parametrize("fill_rule", ["evenodd", "nonzero"])
+def test_near_coincident_curves_preserve_positive_clipped_fill(fill_rule: str) -> None:
+    svg = (FIXTURES / "clip_evenodd_cancelled.svg").read_text(encoding="utf-8")
+    second = "M0 0C0 100.000001 100 100.000001 100 0Z"
+    if fill_rule == "nonzero":
+        second = "M100 0C100 100.000001 0 100.000001 0 0Z"
+    svg = svg.replace("Z M0 0C0 100 100 100 100 0Z", f"Z {second}")
+    svg = svg.replace('fill-rule="evenodd"', f'fill-rule="{fill_rule}"')
+    result = lumina_svg_core.analyze_svg_svg(svg, 100.0, 0.02, allow_strokes=False)
+
+    assert result.status == "supported", result.reason_code
+    assert result.raw.component_count == 1
+    assert geometry_area(result, result.raw, 0) == pytest.approx(5.3427e-5, rel=0.01)
+    assert result.unprintable_fragments.reason_codes == ()
+
+
 def test_viewport_width_bounds_a_clip_with_an_empty_coarse_sample() -> None:
     result = lumina_svg_core.analyze_svg_svg(
         "<svg viewBox='0 0 50 50' overflow='visible'>"

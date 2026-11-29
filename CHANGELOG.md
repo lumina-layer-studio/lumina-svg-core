@@ -14,9 +14,9 @@
 - Allow up to two ULPs of viewport extent roundoff. Estimate clipped widths
   on a coarse grid and refine as needed for narrow intersections. Preserve
   visible overflow and fragment diagnostics.
-- Resolve exact even-odd boundary cancellation before clip sizing. Use an
-  explicit viewport as a width bound on empty samples and cap additional
-  curve subdivisions during exploratory sizing.
+- Resolve exact even-odd and nonzero boundary cancellation before clip
+  sizing. Use an explicit viewport as a width bound on empty samples and
+  bound curve subdivision during sizing, physical bounds, and final replay.
 - Compute analytic stroke bounds for an undashed single closed contour with
   round joins, regardless of cap style.
 
@@ -26,8 +26,8 @@
 视口尺寸判定允许两个 ULP 的舍入差，裁切尺寸从粗网格开始估算，遇到狭窄交集时逐级细化，
 保留真实画布溢出和片段诊断。采用圆角连接的单条闭合无虚线描边轮廓直接计算解析包络，
 结果与端帽样式无关。
-裁切尺寸预估先识别按奇偶规则精确抵消的边界，粗网格为空时也可采用显式视口的宽度下界，
-并限制预估阶段额外产生的曲线细分。
+裁切尺寸预估先识别按奇偶或非零绕数规则精确抵消的边界，粗网格为空时也可采用显式视口的宽度下界。
+尺寸预估、正式包围盒计算与最终重放均限制额外的曲线细分。
 
 ## 0.3.4 — Clipped SVG bounds scaling
 

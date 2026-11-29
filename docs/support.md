@@ -52,10 +52,18 @@ narrow intersections. The final bounds calculation and replay still use the
 physical tolerance and retain fragment diagnostics.
 
 Clip sizing excludes paint whose source bounds miss the clip and compound
-even-odd fills whose recorded boundary edges cancel exactly. An explicit
-viewport supplies a lower width bound even when the current grid resolves no
-paint. Exploratory sizing bounds additional curve subdivisions and returns
-`unsupported_clip_dynamic_range` if that work cannot establish a scale.
+fills whose recorded edges cancel exactly. Even-odd counts edge parity and
+nonzero counts signed edge multiplicities. The proof requires matching
+recorded segments and control points. An explicit viewport supplies a lower
+width bound even when the current grid resolves no paint.
+
+Sizing, physical bounds, and replay limit subdivisions per curve. Each sizing
+trial has its own allowance. Physical bounds and final replay share a work
+allowance that grows with the number of recorded curves, including across
+parallel workers. Exhausting a subdivision budget returns
+`unsupported_clip_dynamic_range` for clipped documents and
+`unsupported_complexity` for unclipped documents. The requested tolerance is
+preserved.
 
 Malformed XML, file errors, invalid numeric state, actual allocation failures,
 and recursion cycles still fail. Desktop input is not rejected merely because

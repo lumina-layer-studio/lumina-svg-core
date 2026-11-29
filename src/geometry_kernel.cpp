@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -1704,23 +1705,23 @@ struct ClipBoundsPlan {
     double minimum_paint_extent{std::numeric_limits<double>::infinity()};
 };
 
-bool evenOddFillCancels(const lunasvg::PaintCommand& command)
+bool fillBoundaryCancels(const lunasvg::PaintCommand& command)
 {
-    if(command.fill_rule != lunasvg::PaintFillRule::EvenOdd
-            || command.source_subpath_area_potential.size() < 2
+    if(command.source_subpath_area_potential.size() < 2
             || std::find(command.source_subpath_area_potential.begin(),
                          command.source_subpath_area_potential.end(), 0)
                 != command.source_subpath_area_potential.end())
         return false;
 
-    // An even multiplicity of every boundary edge gives zero crossing parity
-    // everywhere off the boundary. Compare recorded coordinates exactly so
-    // distinct curves that enclose a narrow region are never identified.
+    // Zero edge multiplicities give zero crossing parity (even-odd) or zero
+    // winding (nonzero) everywhere off the boundary. Compare the recorded
+    // control points exactly to preserve the region between distinct curves.
+    const bool evenOdd = command.fill_rule == lunasvg::PaintFillRule::EvenOdd;
     using Edge = std::pair<bool, std::array<double, 8>>;
-    std::set<Edge> oddEdges;
-    const auto toggleEdge = [&](const PointD& start, const PointD& end,
-                                const PointD& control1, const PointD& control2,
-                                bool cubic) {
+    std::map<Edge, std::ptrdiff_t> edgeMultiplicities;
+    const auto addEdge = [&](const PointD& start, const PointD& end,
+                             const PointD& control1, const PointD& control2,
+                             bool cubic) {
         const std::array<double, 8> forward{{
             start.x, start.y, control1.x, control1.y,
             control2.x, control2.y, end.x, end.y,
@@ -1731,10 +1732,16 @@ bool evenOddFillCancels(const lunasvg::PaintCommand& command)
         }};
         if(forward == reverse)
             return; // A point or a curve that exactly retraces itself.
-        const auto [position, inserted] = oddEdges.emplace(
-            cubic, std::min(forward, reverse));
-        if(!inserted)
-            oddEdges.erase(position);
+        const bool reversed = reverse < forward;
+        const auto position = edgeMultiplicities.try_emplace(
+            Edge{cubic, reversed ? reverse : forward}, 0).first;
+        auto& multiplicity = position->second;
+        if(evenOdd)
+            multiplicity ^= 1;
+        else
+            multiplicity += reversed ? -1 : 1;
+        if(multiplicity == 0)
+            edgeMultiplicities.erase(position);
     };
 
     using Verb = lunasvg::PaintPathVerb;
@@ -1748,7 +1755,7 @@ bool evenOddFillCancels(const lunasvg::PaintCommand& command)
     };
     const auto closeSubpath = [&]() {
         if(hasSubpath)
-            toggleEdge(current, start, {}, {}, false);
+            addEdge(current, start, {}, {}, false);
         current = start;
     };
     for(const auto verb : command.path_verbs) {
@@ -1760,7 +1767,7 @@ bool evenOddFillCancels(const lunasvg::PaintCommand& command)
             break;
         case Verb::LineTo: {
             const auto end = nextPoint();
-            toggleEdge(current, end, {}, {}, false);
+            addEdge(current, end, {}, {}, false);
             current = end;
             break;
         }
@@ -1768,7 +1775,7 @@ bool evenOddFillCancels(const lunasvg::PaintCommand& command)
             const auto first = nextPoint();
             const auto second = nextPoint();
             const auto end = nextPoint();
-            toggleEdge(current, end, first, second, true);
+            addEdge(current, end, first, second, true);
             current = end;
             break;
         }
@@ -1778,7 +1785,7 @@ bool evenOddFillCancels(const lunasvg::PaintCommand& command)
         }
     }
     closeSubpath(); // SVG fill also closes open subpaths.
-    return hasSubpath && oddEdges.empty();
+    return hasSubpath && edgeMultiplicities.empty();
 }
 
 ClipBoundsPlan buildClipBoundsPlan(
@@ -1794,7 +1801,7 @@ ClipBoundsPlan buildClipBoundsPlan(
     for(const auto& command : commands) {
         if(command.kind == lunasvg::PaintCommandKind::ClipBegin) {
             auto bounds = exactFillBounds(command);
-            const bool cancelled = bounds.valid() && evenOddFillCancels(command);
+            const bool cancelled = bounds.valid() && fillBoundaryCancels(command);
             if(cancelled)
                 plan.cancelled_fills.insert(&command);
             else
@@ -1815,7 +1822,7 @@ ClipBoundsPlan buildClipBoundsPlan(
             ? exactFillBounds(command)
             : exactPaintBounds(command, complexityBudget);
         bool cancelled = command.kind == lunasvg::PaintCommandKind::Fill
-            && bounds.valid() && evenOddFillCancels(command);
+            && bounds.valid() && fillBoundaryCancels(command);
         if(cancelled)
             plan.cancelled_fills.insert(&command);
         else
@@ -1904,7 +1911,7 @@ void flattenCubic(const PointD& start, const PointD& control1,
         return;
     }
 
-    complexityBudget.consumeCurveSubdivisions();
+    complexityBudget.subdivideCurve();
     const PointD p01{(start.x + control1.x) * 0.5,
                      (start.y + control1.y) * 0.5};
     const PointD p12{(control1.x + control2.x) * 0.5,
@@ -1942,7 +1949,7 @@ void flattenCubicWithMinimumDepth(
         return;
     }
 
-    complexityBudget.consumeCurveSubdivisions();
+    complexityBudget.subdivideCurve();
     const PointD p01{(start.x + control1.x) * 0.5,
                      (start.y + control1.y) * 0.5};
     const PointD p12{(control1.x + control2.x) * 0.5,
@@ -2218,7 +2225,7 @@ double sourceAreaUpperBound(
                 : size_t{1});
     }
     std::vector<PointD> boundary;
-    complexityBudget.consumeCurveSubdivisions(
+    complexityBudget.curveSubdivisions().consume(
         maximumBoundaryPoints - 1 - segments.size());
     complexityBudget.consumeGeneratedPoints(maximumBoundaryPoints);
     boundary.reserve(maximumBoundaryPoints);
@@ -2328,6 +2335,7 @@ bool refineCollapsedCurveBoundary(
             incomingApproximationErrors.push_back(0.0);
             continue;
         }
+        domain.complexity_budget->beginCurve();
         flattenCubicWithMinimumDepth(
             segment.start, segment.control1, segment.control2, segment.end,
             localTolerance, singularValue, 0,
@@ -2624,6 +2632,7 @@ Paths64 flattenFill(const lunasvg::PaintCommand& command,
             sourceSegments.push_back({
                 current, control1, control2, end, true,
             });
+            complexityBudget.beginCurve();
             flattenCubic(current, control1, control2, end,
                          localTolerance, singularValue, 0, subpath,
                          incomingApproximationErrors, complexityBudget);
@@ -2995,10 +3004,12 @@ std::optional<size_t> configuredReplayTestFailureAfter()
 }
 
 struct PreparedCommandNormalization {
+    explicit PreparedCommandNormalization(CurveSubdivisionBudget& subdivisions)
+        : complexity_budget(subdivisions) {}
+
     PrecisionPaths geometry;
     TopologyTrace topology_trace;
     ComplexityBudget complexity_budget;
-    std::exception_ptr failure;
     bool ready{false};
 };
 
@@ -3012,6 +3023,8 @@ void discardPreparedNormalizations(PreparedNormalizationBatch& batch)
     std::vector<PreparedCommandNormalization>().swap(batch.commands);
     batch.worker_count = 1;
 }
+
+class ParallelReplayRetry : public std::exception {};
 
 PreparedNormalizationBatch prepareCommandNormalizations(
     const std::vector<lunasvg::PaintCommand>& commands,
@@ -3041,7 +3054,8 @@ PreparedNormalizationBatch prepareCommandNormalizations(
             if(commandNeedsNormalization(commands[index]))
                 taskIndices.push_back(index);
         }
-        batch.commands.resize(commands.size());
+        batch.commands.resize(commands.size(), PreparedCommandNormalization(
+            domain.complexity_budget->curveSubdivisions()));
     } catch(const std::bad_alloc&) {
         discardPreparedNormalizations(batch);
         return batch;
@@ -3069,8 +3083,8 @@ PreparedNormalizationBatch prepareCommandNormalizations(
                     ? normalizeStroke(command, taskDomain)
                     : normalizeFill(command, taskDomain);
             } catch(...) {
-                prepared.failure = std::current_exception();
                 taskFailed.store(true, std::memory_order_release);
+                return;
             }
             prepared.ready = true;
         }
@@ -3105,11 +3119,9 @@ PreparedNormalizationBatch prepareCommandNormalizations(
     for(auto& worker : workers)
         worker.join();
     if(taskFailed.load(std::memory_order_acquire))
-        discardPreparedNormalizations(batch);
+        throw ParallelReplayRetry();
     return batch;
 }
-
-class ParallelReplayRetry : public std::exception {};
 
 PrecisionPaths consumePreparedNormalization(
     PreparedCommandNormalization* prepared,
@@ -3123,8 +3135,6 @@ PrecisionPaths consumePreparedNormalization(
     }
     if(!prepared->ready)
         throw std::logic_error("missing_prepared_normalization");
-    if(prepared->failure != nullptr)
-        std::rethrow_exception(prepared->failure);
     domain.complexity_budget->mergeFrom(prepared->complexity_budget);
     if(domain.topology_trace != nullptr) {
         auto& destination = domain.topology_trace->boundaries;
@@ -3287,12 +3297,15 @@ PaintReplay replayPaintCommands(
     if(domain.complexity_budget == nullptr)
         throw std::logic_error("missing_complexity_budget");
     const ComplexityBudget budgetBeforeReplay = *domain.complexity_budget;
+    auto& subdivisions = domain.complexity_budget->curveSubdivisions();
+    const size_t subdivisionsBeforeReplay = subdivisions.remaining();
     const size_t topologySizeBeforeReplay = domain.topology_trace == nullptr
         ? 0 : domain.topology_trace->boundaries.size();
     try {
         return replayPaintCommandsOnce(commands, domain, true);
     } catch(const ParallelReplayRetry&) {
         *domain.complexity_budget = budgetBeforeReplay;
+        subdivisions.restore(subdivisionsBeforeReplay);
         if(domain.topology_trace != nullptr) {
             domain.topology_trace->boundaries.resize(
                 topologySizeBeforeReplay);
@@ -4653,7 +4666,8 @@ bool sameViewportExtent(double viewportExtent, double unionExtent)
 
 std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
                                           double targetWidthMm,
-                                          double toleranceMm)
+                                          double toleranceMm,
+                                          bool hasClipCommands)
 {
     auto result = std::make_shared<NativeResult>();
     const auto buildStarted = std::chrono::steady_clock::now();
@@ -4674,13 +4688,26 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
                 || command.kind == lunasvg::PaintCommandKind::Stroke;
         }));
     requireFiniteRecording(recording.commands, recording.viewport);
-    ComplexityBudget complexityBudget;
+    size_t cubicCount = 0;
+    for(const auto& command : recording.commands) {
+        const auto commandCubics = std::count(
+            command.path_verbs.begin(), command.path_verbs.end(),
+            lunasvg::PaintPathVerb::CubicTo);
+        cubicCount = checkedSizeSum(cubicCount, static_cast<size_t>(commandCubics));
+    }
+    // Bound amplification, including when a single large curve is mixed
+    // into a complex document. Size the shared allowance by recorded curve
+    // work so ordinary large inputs can afford all physical passes.
+    constexpr size_t BASE_PHYSICAL_SUBDIVISIONS = 262'144;
+    constexpr size_t PHYSICAL_SUBDIVISIONS_PER_INPUT_CUBIC = 128;
+    constexpr size_t MAX_SUBDIVISIONS_PER_CUBIC = 65'536;
+    const size_t physicalSubdivisionLimit = checkedSizeSum(
+        BASE_PHYSICAL_SUBDIVISIONS, checkedSizeProduct(
+            cubicCount, PHYSICAL_SUBDIVISIONS_PER_INPUT_CUBIC));
+    CurveSubdivisionBudget subdivisions(
+        physicalSubdivisionLimit, MAX_SUBDIVISIONS_PER_CUBIC);
+    ComplexityBudget complexityBudget(subdivisions);
     result->max_flattening_error_mm = toleranceMm * 0.4;
-    const bool hasClipCommands = std::any_of(
-        recording.commands.begin(), recording.commands.end(),
-        [](const lunasvg::PaintCommand& command) {
-            return command.kind == lunasvg::PaintCommandKind::ClipBegin;
-        });
     const double maximumInputErrorSource =
         maximumInputPrecisionErrorSource(
             recording.commands, recording.viewport,
@@ -4797,7 +4824,10 @@ std::shared_ptr<NativeResult> buildResult(RecorderResult recording,
                 sizingGridStep = std::max(
                     sizingGridStep * 0.1, minimumSizingGridStep)) {
             const bool atFinestGrid = sizingGridStep == minimumSizingGridStep;
-            ComplexityBudget sizingBudget(MAX_SIZING_SUBDIVISIONS);
+            CurveSubdivisionBudget sizingSubdivisions(
+                std::min(MAX_SIZING_SUBDIVISIONS, physicalSubdivisionLimit),
+                MAX_SUBDIVISIONS_PER_CUBIC);
+            ComplexityBudget sizingBudget(sizingSubdivisions);
             const PhysicalDomain sizingDomain{
                 boundsPlan.coordinate_bounds.min_x,
                 boundsPlan.coordinate_bounds.min_y,
@@ -5129,6 +5159,7 @@ std::shared_ptr<NativeResult> analyzeWith(Loader&& loader,
 {
     uint64_t inputPaintCount = 0;
     double completedRecorderSeconds = 0.0;
+    bool hasClipCommands = false;
     auto countPaintCommands = [](const RecorderResult& recording) {
         return static_cast<uint64_t>(std::count_if(
             recording.commands.begin(), recording.commands.end(),
@@ -5180,8 +5211,13 @@ std::shared_ptr<NativeResult> analyzeWith(Loader&& loader,
                 recording.commands.end());
             inputPaintCount = countPaintCommands(recording);
         }
+        hasClipCommands = std::any_of(
+            recording.commands.begin(), recording.commands.end(),
+            [](const lunasvg::PaintCommand& command) {
+                return command.kind == lunasvg::PaintCommandKind::ClipBegin;
+            });
         auto result = buildResult(
-            std::move(recording), targetWidthMm, toleranceMm);
+            std::move(recording), targetWidthMm, toleranceMm, hasClipCommands);
         const auto kernelFinished = std::chrono::steady_clock::now();
         result->recorder_seconds = std::chrono::duration<double>(
             recorderFinished - recorderStarted).count();
@@ -5205,7 +5241,8 @@ std::shared_ptr<NativeResult> analyzeWith(Loader&& loader,
     } catch(const CurveSubdivisionLimitError&) {
         auto result = std::make_shared<NativeResult>();
         result->status = "unsupported";
-        result->reason_code = "unsupported_clip_dynamic_range";
+        result->reason_code = hasClipCommands
+            ? "unsupported_clip_dynamic_range" : "unsupported_complexity";
         result->input_paint_count = inputPaintCount;
         result->recorder_seconds = completedRecorderSeconds;
         return result;

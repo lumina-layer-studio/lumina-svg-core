@@ -67,9 +67,12 @@ def _clipped_curve_fixture(mode: str) -> str:
     )
 
 
-def _measure_clipped_svg(svg: str) -> dict:
+def _measure_clipped_svg(
+    svg: str, *, workers: int = 1, allow_strokes: bool = False,
+    rss_limit_mib: int = 192,
+) -> dict:
     # Use a fresh process for peak RSS. Stop a regressed worker before it can
-    # allocate the rest of a very fine, discarded subdivision.
+    # complete a pathological subdivision.
     program = """
 import json
 import os
@@ -78,6 +81,7 @@ import threading
 import time
 import lumina_svg_core as core
 
+rss_limit = int(sys.argv[1]) * 1024**2
 if sys.platform in {"darwin", "linux"}:
     import resource
 
@@ -89,15 +93,15 @@ if sys.platform in {"darwin", "linux"}:
         while True:
             time.sleep(0.01)
             rss = peak_rss()
-            if rss > 192 * 1024**2:
-                print(f"clip sizing crossed the RSS limit ({rss} bytes)", file=sys.stderr, flush=True)
+            if rss > rss_limit:
+                print(f"native replay crossed the RSS limit ({rss} bytes)", file=sys.stderr, flush=True)
                 os._exit(1)
 
     threading.Thread(target=watch_rss, daemon=True).start()
 
 svg = sys.stdin.read()
 start = time.perf_counter()
-result = core.analyze_svg_svg(svg, 100.0, 0.02, allow_strokes=False)
+result = core.analyze_svg_svg(svg, 100.0, 0.02, allow_strokes=sys.argv[2] == "1")
 report = {
     "seconds": time.perf_counter() - start,
     "status": result.status,
@@ -111,14 +115,14 @@ if sys.platform in {"darwin", "linux"}:
 print(json.dumps(report))
 """
     measured = subprocess.run(
-        [sys.executable, "-B", "-c", program],
+        [sys.executable, "-B", "-c", program, str(rss_limit_mib), str(int(allow_strokes))],
         input=svg, text=True, capture_output=True, timeout=10,
-        env={**os.environ, "LUMINA_SVG_REPLAY_THREADS": "1"},
+        env={**os.environ, "LUMINA_SVG_REPLAY_THREADS": str(workers)},
     )
     assert measured.returncode == 0, measured.stderr
     result = json.loads(measured.stdout)
     if sys.platform in {"darwin", "linux"}:
-        assert result["peak_rss_bytes"] < 192 * 1024**2, result
+        assert result["peak_rss_bytes"] < rss_limit_mib * 1024**2, result
     return result
 
 
@@ -177,3 +181,90 @@ def test_uncertain_empty_clip_sizing_has_a_bounded_work_limit() -> None:
     assert result["status"] == "unsupported", result
     assert result["reason"] == "unsupported_clip_dynamic_range"
     assert result["components"] == 0
+
+
+@pytest.mark.parametrize("gap", [1e-2, 1e-4, 1e-6])
+def test_reverse_winding_curve_cancellation_preserves_the_clipped_slit(gap: float) -> None:
+    svg = (FIXTURES / "cancel-plus-narrow-nonzero-1e-06.svg").read_text(encoding="utf-8")
+    svg = svg.replace("999.999999000000", f"{1000 - gap:.12f}")
+    result = _measure_clipped_svg(svg, rss_limit_mib=96)
+
+    assert result["status"] == "supported", result
+    assert result["components"] == 1
+    assert result["fragments"] == ["fill_rule_cancelled"]
+    assert result["bbox"] == pytest.approx(
+        (1000 - gap, 0.0, gap, gap), rel=3e-5, abs=1e-12,
+    )
+
+
+def test_narrow_clip_limits_differently_segmented_curves() -> None:
+    svg = (FIXTURES / "cancel-plus-narrow-evenodd-split.svg").read_text(encoding="utf-8")
+    result = _measure_clipped_svg(svg, rss_limit_mib=96)
+
+    assert result["status"] == "unsupported", result
+    assert result["reason"] == "unsupported_clip_dynamic_range"
+    assert result["components"] == 0
+
+
+def test_physical_clip_bounds_limit_curve_subdivision_after_coarse_sizing() -> None:
+    # The small viewport provides the lower width bound on the first grid.
+    # The clip extends below it, requiring the physical bounds replay.
+    svg = (
+        "<svg viewBox='0 0 .000001 .000001' overflow='visible'>"
+        "<defs><clipPath id='c'><rect width='.0000005' height='.000002'/>"
+        "</clipPath></defs>"
+        "<path d='M0 0C0 100 100 100 100 0Z' clip-path='url(#c)'/></svg>"
+    )
+    result = _measure_clipped_svg(svg, rss_limit_mib=96)
+
+    assert result["status"] == "unsupported", result
+    assert result["reason"] == "unsupported_clip_dynamic_range"
+    assert result["components"] == 0
+
+
+@pytest.mark.parametrize(("workers", "stroke"), [(1, False), (2, False), (2, True)])
+def test_final_replay_limits_curve_subdivision_when_viewport_fixes_scale(
+    workers: int, stroke: bool,
+) -> None:
+    style = "fill='none' stroke='black' stroke-width='.125'" if stroke else ""
+    # Both conservative clipped bounds fit the viewport, so sizing and
+    # physical bounds replay are skipped. The final replay still flattens.
+    svg = (
+        "<svg viewBox='0 0 .000001 .000001' overflow='visible'>"
+        "<defs><clipPath id='c'><rect width='.0000005' height='.0000005'/>"
+        "</clipPath></defs>"
+        f"<path {style} d='M0 0C0 100 100 100 100 0Z' clip-path='url(#c)'/>"
+        "<rect width='.00000025' height='.00000025'/></svg>"
+    )
+    result = _measure_clipped_svg(
+        svg, workers=workers, allow_strokes=stroke, rss_limit_mib=96,
+    )
+
+    assert result["status"] == "unsupported", result
+    assert result["reason"] == "unsupported_clip_dynamic_range"
+    assert result["components"] == 0
+
+
+def test_parallel_replay_shares_curve_work_and_restores_it_on_retry(monkeypatch) -> None:
+    root = (
+        "<svg viewBox='0 0 .004 .004' overflow='visible'>"
+        "<defs><clipPath id='c'><rect width='.0001' height='.0001'/>"
+        "</clipPath></defs>"
+    )
+    path = "<path d='M0 0C0 100 100 100 100 0Z' clip-path='url(#c)'/>"
+    within_budget = root + path * 6 + "</svg>"
+    above_budget = root + path * 12 + "</svg>"
+
+    # Each curve fits its own budget. Together they must fit one replay budget.
+    result = _measure_clipped_svg(within_budget, workers=2, rss_limit_mib=96)
+    assert result["status"] == "supported", result
+    assert result["components"] == 6
+    result = _measure_clipped_svg(above_budget, workers=2, rss_limit_mib=96)
+    assert result["status"] == "unsupported", result
+    assert result["reason"] == "unsupported_clip_dynamic_range"
+
+    # An ordered replay failure happens after workers have spent the budget.
+    monkeypatch.setenv("LUMINA_SVG_TEST_REPLAY_FAIL_AFTER", "2")
+    result = _measure_clipped_svg(within_budget, workers=2, rss_limit_mib=96)
+    assert result["status"] == "supported", result
+    assert result["components"] == 6
