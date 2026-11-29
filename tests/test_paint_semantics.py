@@ -1885,19 +1885,87 @@ def test_closed_round_join_stroke_has_exact_bounds_for_every_cap(linecap: str) -
     assert result.bbox == (-4.0, -51.0, 88.0, 177.0)
 
 
-def test_clip_sizing_refines_to_a_microscopic_triangular_intersection() -> None:
+@pytest.mark.parametrize("gap", [1e-2, 1e-4, 1e-6])
+def test_clip_sizing_refines_to_a_microscopic_triangular_intersection(
+    gap: float,
+) -> None:
     result = lumina_svg_core.analyze_svg_svg(
         "<svg><defs><clipPath id='c'><path d='M0 0H1000L0 1000Z'/>"
-        "</clipPath></defs><rect x='999.9999' width='1000' height='1000' "
+        f"</clipPath></defs><rect x='{1000 - gap:.12f}' width='1000' height='1000' "
         "clip-path='url(#c)'/></svg>", 100.0, 0.02, allow_strokes=False,
     )
 
     assert result.status == "supported", result.reason_code
-    assert result.bbox == pytest.approx((999.9999, 0.0, 1e-4, 1e-4), abs=5e-9)
+    assert result.bbox == pytest.approx(
+        (1000 - gap, 0.0, gap, gap), rel=3e-5, abs=1e-12,
+    )
     ring = next(geometry_rings(result, result.raw, 0))
     physical = Polygon(ring * result.scale_factor)
     expected = Polygon([(0, 0), (100, 0), (0, 100)])
     assert physical.boundary.hausdorff_distance(expected.boundary) <= 0.02
+
+
+def test_cancelled_paint_preserves_sizing_of_a_clipped_sibling() -> None:
+    svg = (FIXTURES / "clip_evenodd_cancelled.svg").read_text(encoding="utf-8")
+    svg = svg.replace(
+        "</svg>",
+        '<rect x="20" y="15" width="5" height="4" clip-path="url(#c)"/></svg>',
+    )
+    result = lumina_svg_core.analyze_svg_svg(svg, 100.0, 0.02, allow_strokes=False)
+
+    assert result.status == "supported", result.reason_code
+    assert result.bbox == pytest.approx((0.0, 0.0, 25.0, 19.0))
+    assert result.raw.draw_indices.tolist() == [1]
+    assert result.unprintable_fragments.reason_codes == ("fill_rule_cancelled",)
+    assert result.unprintable_fragments.draw_indices.tolist() == [0]
+
+
+def test_cancelled_large_curve_does_not_consume_a_narrow_intersection_budget() -> None:
+    svg = (FIXTURES / "clip_evenodd_cancelled.svg").read_text(encoding="utf-8")
+    svg = svg.replace(' viewBox="0 0 10 10"', "", 1).replace(
+        "</svg>",
+        '<defs><clipPath id="triangle"><path d="M0 0H1000L0 1000Z"/></clipPath>'
+        '</defs><rect x="999.999999" width="1000" height="1000" '
+        'clip-path="url(#triangle)"/></svg>',
+    )
+    result = lumina_svg_core.analyze_svg_svg(svg, 100.0, 0.02, allow_strokes=False)
+
+    assert result.status == "supported", result.reason_code
+    assert result.bbox == pytest.approx(
+        (999.999999, 0.0, 1e-6, 1e-6), rel=3e-5, abs=1e-12,
+    )
+    assert result.raw.draw_indices.tolist() == [1]
+    assert result.unprintable_fragments.reason_codes == ("fill_rule_cancelled",)
+    assert result.unprintable_fragments.draw_indices.tolist() == [0]
+
+
+def test_coincident_positive_winding_fills_survive_nonzero_clipping() -> None:
+    svg = (FIXTURES / "clip_evenodd_cancelled.svg").read_text(encoding="utf-8")
+    result = lumina_svg_core.analyze_svg_svg(
+        svg.replace('fill-rule="evenodd"', 'fill-rule="nonzero"'),
+        100.0, 0.02, allow_strokes=False,
+    )
+
+    assert result.status == "supported", result.reason_code
+    assert result.raw.component_count == 1
+    assert result.bbox == pytest.approx((0.0, 0.0, 90.0, 75.0))
+    assert result.unprintable_fragments.reason_codes == ()
+
+
+def test_viewport_width_bounds_a_clip_with_an_empty_coarse_sample() -> None:
+    result = lumina_svg_core.analyze_svg_svg(
+        "<svg viewBox='0 0 50 50' overflow='visible'>"
+        "<defs><clipPath id='c'>"
+        "<rect x='80' y='1' width='10' height='0.001'/></clipPath></defs>"
+        "<rect width='100' height='2' clip-path='url(#c)'/></svg>",
+        100.0, 0.02, allow_strokes=False,
+    )
+
+    assert result.status == "supported", result.reason_code
+    assert result.bbox == pytest.approx((0.0, 0.0, 90.0, 50.0))
+    assert geometry_bounds(result, result.raw, 0) == pytest.approx(
+        (80.0, 1.0, 90.0, 1.001),
+    )
 
 
 def test_viewport_clip_bounds_preserve_visible_overflow_dimensions() -> None:

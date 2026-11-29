@@ -51,6 +51,12 @@ estimate a lower width bound on a coarse grid and refine it as needed for
 narrow intersections. The final bounds calculation and replay still use the
 physical tolerance and retain fragment diagnostics.
 
+Clip sizing excludes paint whose source bounds miss the clip and compound
+even-odd fills whose recorded boundary edges cancel exactly. An explicit
+viewport supplies a lower width bound even when the current grid resolves no
+paint. Exploratory sizing bounds additional curve subdivisions and returns
+`unsupported_clip_dynamic_range` if that work cannot establish a scale.
+
 Malformed XML, file errors, invalid numeric state, actual allocation failures,
 and recursion cycles still fail. Desktop input is not rejected merely because
 of a configured byte, element, command, CSS-work, or elapsed-time quota. Integer

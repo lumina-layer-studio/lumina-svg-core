@@ -18,10 +18,20 @@ public:
         : std::runtime_error(std::move(reason)) {}
 };
 
-// Tracks actual geometry work only to catch size_t overflow. It does not
-// impose an input, memory, or execution budget and is never an admission gate.
+class CurveSubdivisionLimitError : public ComplexityLimitError {
+public:
+    CurveSubdivisionLimitError() : ComplexityLimitError("curve_subdivision_limit") {}
+};
+
+// Replay checks counter overflow. Exploratory sizing can also bound the
+// extra vertices it introduces by subdivision.
 class ComplexityBudget {
 public:
+    ComplexityBudget() = default;
+
+    explicit ComplexityBudget(size_t curveSubdivisionLimit)
+        : m_curveSubdivisionLimit(curveSubdivisionLimit) {}
+
     void consumeGeneratedPoints(size_t count = 1)
     {
         consume(m_generatedPoints, count, "generated_points");
@@ -30,6 +40,14 @@ public:
     void ensureGeneratedPointCapacity(size_t count) const
     {
         ensure(m_generatedPoints, count);
+    }
+
+    void consumeCurveSubdivisions(size_t count = 1)
+    {
+        ensure(m_curveSubdivisions, count);
+        if(count > m_curveSubdivisionLimit - m_curveSubdivisions)
+            throw CurveSubdivisionLimitError();
+        m_curveSubdivisions += count;
     }
 
     void consumeGeneratedRings(size_t count = 1)
@@ -72,6 +90,7 @@ public:
     void mergeFrom(const ComplexityBudget& other)
     {
         mergeCounter(m_generatedPoints, other.m_generatedPoints);
+        consumeCurveSubdivisions(other.m_curveSubdivisions);
         mergeCounter(m_generatedRings, other.m_generatedRings);
         mergeCounter(m_booleanInputPoints, other.m_booleanInputPoints);
         mergeCounter(m_resultPoints, other.m_resultPoints);
@@ -104,6 +123,8 @@ private:
         current += additional;
     }
 
+    size_t m_curveSubdivisionLimit{std::numeric_limits<size_t>::max()};
+    size_t m_curveSubdivisions{0};
     size_t m_generatedPoints{0};
     size_t m_generatedRings{0};
     size_t m_booleanInputPoints{0};
