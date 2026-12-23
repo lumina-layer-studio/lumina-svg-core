@@ -86,7 +86,7 @@ std::vector<int64_t> readXY(const py::array& raw, double grid_mm) {
         const double sx = buf(i, 0) / grid_mm;
         const double sy = buf(i, 1) / grid_mm;
         if (!std::isfinite(sx) || !std::isfinite(sy) ||
-            std::abs(sx) > 0x1p50 || std::abs(sy) > 0x1p50) {
+            std::abs(sx) > 0x1p28 || std::abs(sy) > 0x1p28) {
             throw std::invalid_argument("xy float64 coordinate out of grid range");
         }
         out[static_cast<size_t>(i) * 2 + 0] = static_cast<int64_t>(std::floor(sx + 0.5));

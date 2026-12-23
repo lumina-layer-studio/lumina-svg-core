@@ -126,9 +126,16 @@ IntPolygon nodeRingContacts(const IntPolygon& input) {
             for (size_t a = 0; a < ri.size(); ++a) {
                 const Point64& a0 = ri[a];
                 const Point64& a1 = ri[(a + 1) % ri.size()];
+                const int64_t ax0 = std::min(a0.x, a1.x);
+                const int64_t ax1 = std::max(a0.x, a1.x);
+                const int64_t ay0 = std::min(a0.y, a1.y);
+                const int64_t ay1 = std::max(a0.y, a1.y);
                 for (size_t b = 0; b < rj.size(); ++b) {
                     const Point64& b0 = rj[b];
                     const Point64& b1 = rj[(b + 1) % rj.size()];
+                    if (ax1 < std::min(b0.x, b1.x) || std::max(b0.x, b1.x) < ax0 ||
+                        ay1 < std::min(b0.y, b1.y) || std::max(b0.y, b1.y) < ay0)
+                        continue;
                     if (segmentsProperlyCrossOrOverlap(a0, a1, b0, b1))
                         throw std::runtime_error("Vector polygon rings overlap on the writer grid");
                     int64_t proj = 0;

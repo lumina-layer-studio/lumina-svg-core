@@ -237,3 +237,10 @@ def test_empty_and_invalid_inputs_rejected() -> None:
         lumina_svg_core.build_layer_meshes(
             xy, ro, po, rgo, np.zeros((0, 4), dtype=np.int64), z, 0.0, workers=1
         )
+    # Coordinate exceeding safe int64 multiplication bound (> 2^28)
+    big = 1 << 29
+    big_xy, big_ro, big_po, big_rgo = _pack_regions([[[[(0, 0), (big, 0), (big, 100), (0, 100)]]]])
+    with pytest.raises(ValueError):
+        lumina_svg_core.build_layer_meshes(
+            big_xy, big_ro, big_po, big_rgo, np.asarray([[0, 0, 0, 1]], dtype=np.int64), z, 0.001, workers=1
+        )

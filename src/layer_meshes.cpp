@@ -185,7 +185,7 @@ std::shared_ptr<LayerMeshesOutput> buildLayerMeshes(const LayerMeshesInput& inpu
     const int64_t num_z = static_cast<int64_t>(input.z_planes_mm.size());
 
     for (size_t i = 0; i < input.xy.size(); ++i) {
-        if (std::abs(input.xy[i]) > (1LL << 50))
+        if (std::abs(input.xy[i]) > (1LL << 28))
             throw std::invalid_argument("xy integer coordinate exceeds safe precision range");
     }
 
